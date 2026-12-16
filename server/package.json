@@ -1,0 +1,21 @@
+{
+  "name": "ar-laser-tag-server",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Authoritative 1v1 WebSocket relay server for AR Laser Tag",
+  "main": "dist/index.js",
+  "scripts": {
+    "dev": "tsc && node dist/index.js",
+    "build": "tsc",
+    "start": "node dist/index.js",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "@types/ws": "^8.5.13",
+    "typescript": "^5.7.2"
+  }
+}

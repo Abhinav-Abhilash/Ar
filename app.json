@@ -3,10 +3,14 @@
     "name": "ViroReact Starter Kit",
     "slug": "viroreact-starter-kit",
     "version": "1.0.0",
-    "orientation": "portrait",
+    "orientation": "landscape",
     "icon": "./assets/images/icon.png",
     "scheme": "expostartkit",
     "userInterfaceStyle": "automatic",
+    "androidStatusBar": {
+      "hidden": true,
+      "translucent": true
+    },
     "ios": {
       "supportsTablet": true,
       "bundleIdentifier": "com.anonymous.expo-starter-kit-typescript"
@@ -28,7 +32,13 @@
     "plugins": [
       "expo-build-properties",
       "expo-router",
-      "expo-status-bar",
+      [
+        "expo-status-bar",
+        {
+          "hidden": true,
+          "style": "light"
+        }
+      ],
       [
         "expo-splash-screen",
         {
@@ -58,11 +68,25 @@
           "rvApiKey": "Add your API key here",
           "rvProjectId": "Add your project ID here"
         }
-      ]
+      ],
+      "@reactvision/react-viro-onnx",
+      "./plugins/withOnnxModels",
+      "./plugins/withImmersiveAndroid"
     ],
     "experiments": {
       "typedRoutes": true,
       "reactCompiler": true
-    }
+    },
+    "extra": {
+      "router": {
+        "asyncRoutes": {
+          "web": true
+        }
+      },
+      "eas": {
+        "projectId": "6f3bfc59-2899-4818-9e81-28ce555335e8"
+      }
+    },
+    "owner": "gamevoid"
   }
 }

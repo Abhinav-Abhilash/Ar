@@ -1,9 +1,9 @@
-const { getDefaultConfig } = require('expo/metro-config');
+const { getDefaultConfig } = require("expo/metro-config");
 
 const config = getDefaultConfig(__dirname);
 
-// Add glb/gltf 3D model support
-config.resolver.assetExts.push('glb', 'gltf');
+// Add ONNX and 3D model support
+config.resolver.assetExts.push("onnx", "glb", "gltf", "vrx");
 
 module.exports = config;
 

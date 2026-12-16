@@ -26,9 +26,8 @@ export default function RootLayout() {
             }}
           />
         </Stack>
-        {/* Light status bar for the full-screen AR camera home; the Settings
-            screen overrides this with style="auto". */}
-        <StatusBar style="light" />
+        {/* Full-screen hidden status bar for immersive landscape AR combat. */}
+        <StatusBar hidden style="light" />
       </ThemeProvider>
     </SettingsProvider>
   );
