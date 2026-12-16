@@ -1,14 +1,35 @@
 import {
-  DEFAULT_WEAPON_ID,
+  DEFAULT_PRIMARY_WEAPON_ID,
+  DEFAULT_SIDEARM_WEAPON_ID,
   evaluateZoneDamage,
   getFireIntervalMs,
   HitZone,
+  RangeBand,
+  ShieldId,
+  SHIELDS,
   WEAPONS,
   WeaponId,
   WeaponSpec,
 } from "./weapons";
 
 export const DEFAULT_MAX_HP = 250;
+export const SHIELD_DAMAGE_ABSORPTION = 0.66;
+export const MAX_RECOIL_Y = 96;
+export const MAX_RECOIL_X = 54;
+
+export type LoadoutSlot = "primary" | "sidearm";
+
+export interface SlotAmmoState {
+  readonly weaponId: WeaponId;
+  readonly magAmmo: number;
+  readonly reserveAmmo: number;
+}
+
+export interface RecoilState {
+  readonly offsetX: number;
+  readonly offsetY: number;
+  readonly bloom: number;
+}
 
 export interface CombatTelemetry {
   readonly shotsFired: number;
@@ -19,6 +40,12 @@ export interface CombatTelemetry {
 
 export interface CombatState {
   readonly weapon: WeaponSpec;
+  readonly activeSlot: LoadoutSlot;
+  readonly primary: SlotAmmoState;
+  readonly sidearm: SlotAmmoState;
+  readonly shieldId: ShieldId | null;
+  readonly shieldHp: number;
+  readonly maxShieldHp: number;
   readonly hp: number;
   readonly maxHp: number;
   readonly magAmmo: number;
@@ -28,6 +55,7 @@ export interface CombatState {
   readonly reloadStartedAtMs: number | null;
   readonly reloadEndsAtMs: number | null;
   readonly lastFiredAtMs: number | null;
+  readonly recoil: RecoilState;
   readonly telemetry: CombatTelemetry;
 }
 
@@ -53,22 +81,44 @@ export interface MagazineGrantResult {
   readonly state: CombatState;
 }
 
-export function createCombatState(
-  weaponId: WeaponId = DEFAULT_WEAPON_ID,
-  maxHp: number = DEFAULT_MAX_HP
-): CombatState {
-  const weapon = WEAPONS[weaponId];
+function createSlotState(weaponId: WeaponId): SlotAmmoState {
+  const spec = WEAPONS[weaponId];
   return {
-    weapon,
+    weaponId,
+    magAmmo: spec.magSize,
+    reserveAmmo: spec.reserveMax,
+  };
+}
+
+export function createCombatState(
+  primaryWeaponId: WeaponId = DEFAULT_PRIMARY_WEAPON_ID,
+  maxHp: number = DEFAULT_MAX_HP,
+  sidearmWeaponId: WeaponId = DEFAULT_SIDEARM_WEAPON_ID,
+  shieldId: ShieldId | null = null
+): CombatState {
+  const primary = createSlotState(primaryWeaponId);
+  const sidearm = createSlotState(sidearmWeaponId);
+  const activeWeapon = WEAPONS[primary.weaponId];
+  const shieldHp = shieldId ? SHIELDS[shieldId].shieldHp : 0;
+
+  return {
+    weapon: activeWeapon,
+    activeSlot: "primary",
+    primary,
+    sidearm,
+    shieldId,
+    shieldHp,
+    maxShieldHp: shieldHp,
     hp: maxHp,
     maxHp,
-    magAmmo: weapon.magSize,
-    reserveAmmo: weapon.reserveMax,
+    magAmmo: primary.magAmmo,
+    reserveAmmo: primary.reserveAmmo,
     isAiming: false,
     isReloading: false,
     reloadStartedAtMs: null,
     reloadEndsAtMs: null,
     lastFiredAtMs: null,
+    recoil: { offsetX: 0, offsetY: 0, bloom: 0 },
     telemetry: {
       shotsFired: 0,
       shotsHit: 0,
@@ -102,7 +152,7 @@ export function getReloadProgress(state: CombatState, nowMs: number): number {
 }
 
 export function isAmmoLowOrEmpty(state: CombatState): boolean {
-  const lowMagThreshold = Math.ceil(state.weapon.magSize * 0.3);
+  const lowMagThreshold = Math.max(1, Math.ceil(state.weapon.magSize * 0.3));
   const canHoldMoreReserve = state.reserveAmmo < state.weapon.reserveMax;
   if (!canHoldMoreReserve) {
     return false;
@@ -124,6 +174,175 @@ export function toggleAiming(state: CombatState): CombatState {
   return setAiming(state, !state.isAiming);
 }
 
+export function equipWeapon(
+  state: CombatState,
+  weaponId: WeaponId
+): CombatState {
+  const spec = WEAPONS[weaponId];
+  const targetSlot: LoadoutSlot =
+    spec.category === "sidearm" ? "sidearm" : "primary";
+
+  const nextPrimary =
+    targetSlot === "primary" ? createSlotState(weaponId) : state.primary;
+  const nextSidearm =
+    targetSlot === "sidearm" ? createSlotState(weaponId) : state.sidearm;
+  const activeSlotState = targetSlot === "primary" ? nextPrimary : nextSidearm;
+
+  return {
+    ...state,
+    weapon: spec,
+    activeSlot: targetSlot,
+    primary: nextPrimary,
+    sidearm: nextSidearm,
+    magAmmo: activeSlotState.magAmmo,
+    reserveAmmo: activeSlotState.reserveAmmo,
+    isAiming: false,
+    isReloading: false,
+    reloadStartedAtMs: null,
+    reloadEndsAtMs: null,
+    lastFiredAtMs: null,
+    recoil: { offsetX: 0, offsetY: 0, bloom: 0 },
+  };
+}
+
+export function switchLoadoutSlot(
+  state: CombatState,
+  slot: LoadoutSlot
+): CombatState {
+  if (state.activeSlot === slot) {
+    return state;
+  }
+
+  const slotData = slot === "primary" ? state.primary : state.sidearm;
+  const nextWeapon = WEAPONS[slotData.weaponId];
+
+  return {
+    ...state,
+    weapon: nextWeapon,
+    activeSlot: slot,
+    magAmmo: slotData.magAmmo,
+    reserveAmmo: slotData.reserveAmmo,
+    isAiming: false,
+    isReloading: false,
+    reloadStartedAtMs: null,
+    reloadEndsAtMs: null,
+    recoil: { offsetX: 0, offsetY: 0, bloom: 0 },
+  };
+}
+
+export function toggleLoadoutSlot(state: CombatState): CombatState {
+  return switchLoadoutSlot(
+    state,
+    state.activeSlot === "primary" ? "sidearm" : "primary"
+  );
+}
+
+export function equipShield(
+  state: CombatState,
+  shieldId: ShieldId | null
+): CombatState {
+  if (!shieldId) {
+    return {
+      ...state,
+      shieldId: null,
+      shieldHp: 0,
+      maxShieldHp: 0,
+    };
+  }
+  const spec = SHIELDS[shieldId];
+  return {
+    ...state,
+    shieldId,
+    shieldHp: spec.shieldHp,
+    maxShieldHp: spec.shieldHp,
+  };
+}
+
+export function kickRecoil(
+  recoil: RecoilState,
+  weapon: WeaponSpec,
+  isAiming: boolean,
+  shotCounter: number
+): RecoilState {
+  const adsScale = isAiming ? weapon.adsRecoilMultiplier : 1;
+  const horizontalSign = shotCounter % 2 === 0 ? 1 : -1;
+  const horizontalJitter =
+    (((shotCounter * 37) % 100) / 100) * 0.7 + 0.3;
+
+  const nextY = Math.min(
+    MAX_RECOIL_Y,
+    recoil.offsetY + weapon.recoilKickY * adsScale
+  );
+  const nextX = Math.max(
+    -MAX_RECOIL_X,
+    Math.min(
+      MAX_RECOIL_X,
+      recoil.offsetX +
+        horizontalSign * weapon.recoilSpreadX * horizontalJitter * adsScale
+    )
+  );
+  const nextBloom = Math.min(1, recoil.bloom + 0.24 * adsScale);
+
+  return {
+    offsetX: nextX,
+    offsetY: nextY,
+    bloom: nextBloom,
+  };
+}
+
+export function recoverRecoil(
+  recoil: RecoilState,
+  weapon: WeaponSpec,
+  dtSec: number
+): RecoilState {
+  if (
+    recoil.offsetX === 0 &&
+    recoil.offsetY === 0 &&
+    recoil.bloom === 0
+  ) {
+    return recoil;
+  }
+
+  const recovery = weapon.recoilRecoveryPerSec * dtSec;
+  const nextY = Math.max(0, recoil.offsetY - recovery);
+
+  let nextX = recoil.offsetX;
+  const horizontalRecovery = recovery * 0.75;
+  if (Math.abs(nextX) <= horizontalRecovery) {
+    nextX = 0;
+  } else {
+    nextX -= Math.sign(nextX) * horizontalRecovery;
+  }
+
+  const nextBloom = Math.max(0, recoil.bloom - dtSec * 2.8);
+
+  return {
+    offsetX: nextX,
+    offsetY: nextY,
+    bloom: nextBloom,
+  };
+}
+
+function withActiveSlotAmmo(
+  state: CombatState,
+  magAmmo: number,
+  reserveAmmo: number
+): CombatState {
+  const updatedSlot: SlotAmmoState = {
+    weaponId: state.weapon.id,
+    magAmmo,
+    reserveAmmo,
+  };
+
+  return {
+    ...state,
+    magAmmo,
+    reserveAmmo,
+    primary: state.activeSlot === "primary" ? updatedSlot : state.primary,
+    sidearm: state.activeSlot === "sidearm" ? updatedSlot : state.sidearm,
+  };
+}
+
 export function startReload(state: CombatState, nowMs: number): CombatState {
   if (
     state.hp <= 0 ||
@@ -142,7 +361,10 @@ export function startReload(state: CombatState, nowMs: number): CombatState {
   };
 }
 
-export function tickCombatState(state: CombatState, nowMs: number): ReloadTickResult {
+export function tickCombatState(
+  state: CombatState,
+  nowMs: number
+): ReloadTickResult {
   if (!state.isReloading || state.reloadEndsAtMs === null) {
     return { completed: false, state };
   }
@@ -154,12 +376,16 @@ export function tickCombatState(state: CombatState, nowMs: number): ReloadTickRe
   const needed = Math.max(0, state.weapon.magSize - state.magAmmo);
   const transferred = Math.min(needed, state.reserveAmmo);
 
+  const ammoUpdated = withActiveSlotAmmo(
+    state,
+    state.magAmmo + transferred,
+    state.reserveAmmo - transferred
+  );
+
   return {
     completed: true,
     state: {
-      ...state,
-      magAmmo: state.magAmmo + transferred,
-      reserveAmmo: state.reserveAmmo - transferred,
+      ...ammoUpdated,
       isReloading: false,
       reloadStartedAtMs: null,
       reloadEndsAtMs: null,
@@ -167,7 +393,11 @@ export function tickCombatState(state: CombatState, nowMs: number): ReloadTickRe
   };
 }
 
-export function tryFireWeapon(state: CombatState, nowMs: number): FireAttemptResult {
+export function tryFireWeapon(
+  state: CombatState,
+  nowMs: number,
+  options?: { readonly ignoreCooldown?: boolean }
+): FireAttemptResult {
   if (state.hp <= 0) {
     return { fired: false, reason: "downed", state };
   }
@@ -180,20 +410,34 @@ export function tryFireWeapon(state: CombatState, nowMs: number): FireAttemptRes
     return { fired: false, reason: "empty", state };
   }
 
-  const intervalMs = getFireIntervalMs(state.weapon);
-  if (state.lastFiredAtMs !== null && nowMs - state.lastFiredAtMs < intervalMs) {
-    return { fired: false, reason: "cooldown", state };
+  if (!options?.ignoreCooldown) {
+    const intervalMs = getFireIntervalMs(state.weapon);
+    if (state.lastFiredAtMs !== null && nowMs - state.lastFiredAtMs < intervalMs) {
+      return { fired: false, reason: "cooldown", state };
+    }
   }
+
+  const nextShotsFired = state.telemetry.shotsFired + 1;
+  const ammoUpdated = withActiveSlotAmmo(
+    state,
+    state.magAmmo - 1,
+    state.reserveAmmo
+  );
 
   return {
     fired: true,
     state: {
-      ...state,
-      magAmmo: state.magAmmo - 1,
+      ...ammoUpdated,
       lastFiredAtMs: nowMs,
+      recoil: kickRecoil(
+        state.recoil,
+        state.weapon,
+        state.isAiming,
+        nextShotsFired
+      ),
       telemetry: {
         ...state.telemetry,
-        shotsFired: state.telemetry.shotsFired + 1,
+        shotsFired: nextShotsFired,
       },
     },
   };
@@ -202,9 +446,11 @@ export function tryFireWeapon(state: CombatState, nowMs: number): FireAttemptRes
 export function recordHitConfirmed(
   state: CombatState,
   zone: HitZone,
-  damageOverride?: number
+  damageOverride?: number,
+  rangeBand: RangeBand = "mid"
 ): CombatState {
-  const damage = damageOverride ?? evaluateZoneDamage(state.weapon, zone);
+  const damage =
+    damageOverride ?? evaluateZoneDamage(state.weapon, zone, rangeBand);
   return {
     ...state,
     telemetry: {
@@ -223,23 +469,39 @@ export function grantMagazine(state: CombatState): MagazineGrantResult {
   }
 
   const addedRounds = Math.min(state.weapon.magSize, room);
+  const nextState = withActiveSlotAmmo(
+    state,
+    state.magAmmo,
+    state.reserveAmmo + addedRounds
+  );
+
   return {
     granted: true,
     addedRounds,
-    state: {
-      ...state,
-      reserveAmmo: state.reserveAmmo + addedRounds,
-    },
+    state: nextState,
   };
 }
 
-export function applyIncomingDamage(state: CombatState, amount: number): CombatState {
+export function applyIncomingDamage(
+  state: CombatState,
+  amount: number
+): CombatState {
   if (amount <= 0 || state.hp <= 0) {
     return state;
   }
+
+  let shieldAbsorbed = 0;
+  if (state.shieldHp > 0) {
+    const desiredAbsorption = Math.round(amount * SHIELD_DAMAGE_ABSORPTION);
+    shieldAbsorbed = Math.min(state.shieldHp, desiredAbsorption);
+  }
+
+  const hpDamage = Math.max(0, amount - shieldAbsorbed);
+
   return {
     ...state,
-    hp: Math.max(0, state.hp - amount),
+    shieldHp: Math.max(0, state.shieldHp - shieldAbsorbed),
+    hp: Math.max(0, state.hp - hpDamage),
   };
 }
 

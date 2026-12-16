@@ -10,8 +10,8 @@ import type {
 
 const DEFAULT_MAX_HP = 250;
 const DEFAULT_DURATION_SEC = 180;
-const MIN_FIRE_INTERVAL_MS = 85;
-const MAX_ALLOWED_DAMAGE = 60;
+const MIN_FIRE_INTERVAL_MS = 55;
+const MAX_ALLOWED_DAMAGE = 300;
 const ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
 type RoomPhase = "lobby" | "active" | "ended";

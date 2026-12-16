@@ -1,7 +1,5 @@
 import React, { useEffect, useRef } from "react";
-import type { ImageSourcePropType } from "react-native";
 import {
-  Viro3DObject,
   ViroBox,
   ViroGameLoop,
   ViroMaterials,
@@ -10,116 +8,132 @@ import {
   ViroSphere,
 } from "@reactvision/react-viro";
 import type { ViroGameLoopUpdateEvent } from "@reactvision/react-viro/dist/components/ViroGameLoop";
+import { isFullScreenScope, WeaponId, WEAPONS } from "../game-core/weapons";
+import {
+  StylizedWeaponModel,
+  WEAPON_GEOMETRY_META,
+} from "./WeaponModels";
 
 ViroMaterials.createMaterials({
-  weaponChassisMat: {
-    diffuseColor: "#14161a",
-    lightingModel: "PBR",
-    roughness: 0.78,
-    metalness: 0.18,
-  },
-  weaponMetalMat: {
-    diffuseColor: "#242830",
-    lightingModel: "PBR",
-    roughness: 0.42,
-    metalness: 0.74,
-  },
-  weaponAccentMat: {
-    diffuseColor: "#323842",
-    lightingModel: "PBR",
-    roughness: 0.32,
-    metalness: 0.85,
-  },
-  opticFrameMat: {
-    diffuseColor: "#0e1014",
-    lightingModel: "PBR",
-    roughness: 0.52,
-    metalness: 0.48,
-  },
-  opticGlassMat: {
-    diffuseColor: "#14222b",
+  muzzleBurstTealMat: {
+    diffuseColor: "#2DD4BF",
+    emissionColor: "#2DD4BF",
     lightingModel: "Constant",
-    alpha: 0.22,
+    alpha: 0.94,
   },
-  opticDotMat: {
-    diffuseColor: "#ff1f3d",
-    emissionColor: "#ff1f3d",
+  muzzleBurstCoralMat: {
+    diffuseColor: "#FF4655",
+    emissionColor: "#FF4655",
     lightingModel: "Constant",
+    alpha: 0.94,
   },
-  muzzleFlashMat: {
-    diffuseColor: "#ff5c6c",
-    emissionColor: "#ff1e38",
+  muzzleBurstAmberMat: {
+    diffuseColor: "#F59E0B",
+    emissionColor: "#F59E0B",
     lightingModel: "Constant",
-    alpha: 0.92,
+    alpha: 0.94,
   },
 });
 
 export interface WeaponRigProps {
+  readonly weaponId: WeaponId;
   readonly isAiming: boolean;
   readonly isReloading: boolean;
   readonly fireSequence: number;
   readonly adsZoomOffset: number;
-  /**
-   * Optional GLB/GLTF/VRX asset (`require("../../assets/models/rifle.glb")`).
-   * Swap this prop in later to replace the procedural rifle mesh in 1 line.
-   */
-  readonly modelSource?: ImageSourcePropType;
 }
 
-const HIP_POS: readonly [number, number, number] = [0.135, -0.145, -0.36];
-const HIP_ROT: readonly [number, number, number] = [1.5, 4.0, -2.0];
+const HIP_POS: readonly [number, number, number] = [0.14, -0.15, -0.37];
+const HIP_ROT: readonly [number, number, number] = [1.5, 4.5, -2.0];
 
-const RELOAD_OFFSET_POS: readonly [number, number, number] = [0.02, -0.075, -0.02];
-const RELOAD_OFFSET_ROT: readonly [number, number, number] = [-22, 16, 26];
+const RELOAD_OFFSET_POS: readonly [number, number, number] = [0.025, -0.085, -0.02];
+const RELOAD_OFFSET_ROT: readonly [number, number, number] = [-26, 18, 30];
 
 function lerp(a: number, b: number, t: number): number {
   return a + (b - a) * t;
 }
 
+function getMuzzleMaterialName(muzzleColor: string): string {
+  switch (muzzleColor.toUpperCase()) {
+    case "#FF4655":
+      return "muzzleBurstCoralMat";
+    case "#F59E0B":
+      return "muzzleBurstAmberMat";
+    default:
+      return "muzzleBurstTealMat";
+  }
+}
+
 export const WeaponRig: React.FC<WeaponRigProps> = ({
+  weaponId,
   isAiming,
   isReloading,
   fireSequence,
   adsZoomOffset,
-  modelSource,
 }) => {
   const rigRef = useRef<ViroNode | null>(null);
   const flashNodeRef = useRef<ViroNode | null>(null);
   const flashLightRef = useRef<ViroOmniLight | null>(null);
 
   const lastFireSeqRef = useRef(fireSequence);
+  const lastWeaponIdRef = useRef<WeaponId>(weaponId);
   const adsProgressRef = useRef(isAiming ? 1 : 0);
   const reloadProgressRef = useRef(isReloading ? 1 : 0);
+  const equipOffsetRef = useRef(1);
   const recoilZRef = useRef(0);
   const recoilPitchRef = useRef(0);
   const flashTimerRef = useRef(0);
   const flashActiveRef = useRef(false);
 
+  const spec = WEAPONS[weaponId];
+  const geoMeta = WEAPON_GEOMETRY_META[weaponId];
+  const hideForScope = isAiming && isFullScreenScope(spec.scopeType);
+  const muzzleMat = getMuzzleMaterialName(spec.muzzleColor);
+
+  useEffect(() => {
+    if (weaponId !== lastWeaponIdRef.current) {
+      lastWeaponIdRef.current = weaponId;
+      equipOffsetRef.current = 1;
+      recoilZRef.current = 0;
+      recoilPitchRef.current = 0;
+    }
+  }, [weaponId]);
+
   useEffect(() => {
     if (fireSequence > lastFireSeqRef.current) {
       lastFireSeqRef.current = fireSequence;
-      recoilZRef.current = 0.032;
-      recoilPitchRef.current = 4.8;
-      flashTimerRef.current = 0.055;
+      const kickScale = Math.min(1.65, Math.max(0.55, spec.recoilKickY / 14));
+      recoilZRef.current = 0.032 * kickScale;
+      recoilPitchRef.current = 5.4 * kickScale;
+      flashTimerRef.current = 0.06;
       if (!flashActiveRef.current) {
         flashActiveRef.current = true;
-        flashNodeRef.current?.setNativeProps({ visible: true });
+        flashNodeRef.current?.setNativeProps({ visible: !hideForScope });
         flashLightRef.current?.setNativeProps({ intensity: 950 });
       }
     }
-  }, [fireSequence]);
+  }, [fireSequence, hideForScope, spec.recoilKickY]);
 
   const handleUpdate = ({ dt }: ViroGameLoopUpdateEvent) => {
     const clampedDt = Math.min(dt, 0.05);
-    const adsBlend = 1 - Math.exp(-16 * clampedDt);
-    const reloadBlend = 1 - Math.exp(-10 * clampedDt);
-    const recoilDecay = Math.exp(-22 * clampedDt);
+    const adsBlend = 1 - Math.exp(-17 * clampedDt);
+    const reloadBlend = 1 - Math.exp(-11 * clampedDt);
+    const equipDecay = Math.exp(-13 * clampedDt);
+    const recoilDecay = Math.exp(-24 * clampedDt);
 
     const targetAds = isAiming && !isReloading ? 1 : 0;
     const targetReload = isReloading ? 1 : 0;
 
     adsProgressRef.current = lerp(adsProgressRef.current, targetAds, adsBlend);
-    reloadProgressRef.current = lerp(reloadProgressRef.current, targetReload, reloadBlend);
+    reloadProgressRef.current = lerp(
+      reloadProgressRef.current,
+      targetReload,
+      reloadBlend
+    );
+    equipOffsetRef.current *= equipDecay;
+    if (equipOffsetRef.current < 0.002) {
+      equipOffsetRef.current = 0;
+    }
 
     recoilZRef.current *= recoilDecay;
     recoilPitchRef.current *= recoilDecay;
@@ -135,20 +149,30 @@ export const WeaponRig: React.FC<WeaponRigProps> = ({
 
     const ads = adsProgressRef.current;
     const reload = reloadProgressRef.current;
+    const equip = equipOffsetRef.current;
 
     const adsPosX = 0.0;
-    const adsPosY = -0.068;
-    const adsPosZ = -0.36 + adsZoomOffset;
+    const adsPosY = -geoMeta.sightHeightY;
+    const adsPosZ = -0.37 + adsZoomOffset;
 
     const baseX = lerp(HIP_POS[0], adsPosX, ads);
     const baseY = lerp(HIP_POS[1], adsPosY, ads);
     const baseZ = lerp(HIP_POS[2], adsPosZ, ads);
 
     const posX = baseX + RELOAD_OFFSET_POS[0] * reload;
-    const posY = baseY + RELOAD_OFFSET_POS[1] * reload;
-    const posZ = baseZ + RELOAD_OFFSET_POS[2] * reload + recoilZRef.current;
+    const posY =
+      baseY + RELOAD_OFFSET_POS[1] * reload - equip * 0.13;
+    const posZ =
+      baseZ +
+      RELOAD_OFFSET_POS[2] * reload +
+      recoilZRef.current +
+      equip * 0.05;
 
-    const rotX = lerp(HIP_ROT[0], 0, ads) + RELOAD_OFFSET_ROT[0] * reload + recoilPitchRef.current;
+    const rotX =
+      lerp(HIP_ROT[0], 0, ads) +
+      RELOAD_OFFSET_ROT[0] * reload +
+      recoilPitchRef.current -
+      equip * 22;
     const rotY = lerp(HIP_ROT[1], 0, ads) + RELOAD_OFFSET_ROT[1] * reload;
     const rotZ = lerp(HIP_ROT[2], 0, ads) + RELOAD_OFFSET_ROT[2] * reload;
 
@@ -159,163 +183,75 @@ export const WeaponRig: React.FC<WeaponRigProps> = ({
   };
 
   return (
-    <ViroNode ref={rigRef} position={[HIP_POS[0], HIP_POS[1], HIP_POS[2]]} rotation={[HIP_ROT[0], HIP_ROT[1], HIP_ROT[2]]}>
+    <ViroNode
+      ref={rigRef}
+      position={[HIP_POS[0], HIP_POS[1], HIP_POS[2]]}
+      rotation={[HIP_ROT[0], HIP_ROT[1], HIP_ROT[2]]}
+      visible={!hideForScope}
+    >
       <ViroGameLoop onUpdate={handleUpdate} />
 
-      {modelSource ? (
-        <Viro3DObject
-          type="GLB"
-          source={modelSource}
-          position={[0, 0, 0]}
-          scale={[1, 1, 1]}
-        />
-      ) : (
-        <ViroNode>
-          {/* Upper & Lower Receiver */}
-          <ViroBox
-            position={[0, 0.008, 0.01]}
-            width={0.044}
-            height={0.056}
-            length={0.28}
-            materials={["weaponChassisMat"]}
-          />
-          {/* Top Picatinny Rail */}
-          <ViroBox
-            position={[0, 0.041, -0.02]}
-            width={0.026}
-            height={0.012}
-            length={0.26}
-            materials={["weaponAccentMat"]}
-          />
-          {/* Free-float Handguard */}
-          <ViroBox
-            position={[0, 0.012, -0.22]}
-            width={0.042}
-            height={0.044}
-            length={0.19}
-            materials={["weaponMetalMat"]}
-          />
-          {/* Heavy Fluted Barrel */}
-          <ViroBox
-            position={[0, 0.016, -0.35]}
-            width={0.018}
-            height={0.018}
-            length={0.16}
-            materials={["weaponAccentMat"]}
-          />
-          {/* Tactical Suppressor / Compensator */}
-          <ViroBox
-            position={[0, 0.016, -0.435]}
-            width={0.028}
-            height={0.028}
-            length={0.055}
-            materials={["weaponChassisMat"]}
-          />
-          {/* Pistol Grip */}
-          <ViroBox
-            position={[0, -0.055, 0.095]}
-            rotation={[-18, 0, 0]}
-            width={0.03}
-            height={0.092}
-            length={0.04}
-            materials={["weaponChassisMat"]}
-          />
-          {/* Angled Magazine */}
-          <ViroBox
-            position={[0, -0.068, -0.04]}
-            rotation={[10, 0, 0]}
-            width={0.026}
-            height={0.105}
-            length={0.048}
-            materials={["weaponMetalMat"]}
-          />
-          {/* Vertical Foregrip */}
-          <ViroBox
-            position={[0, -0.038, -0.22]}
-            width={0.024}
-            height={0.058}
-            length={0.028}
-            materials={["weaponChassisMat"]}
-          />
+      <StylizedWeaponModel weaponId={weaponId} />
 
-          {/* Holographic Red-Dot Optic Housing (centered at y = +0.068 for ADS alignment) */}
-          <ViroBox
-            position={[0, 0.051, -0.02]}
-            width={0.032}
-            height={0.008}
-            length={0.055}
-            materials={["opticFrameMat"]}
-          />
-          <ViroBox
-            position={[-0.018, 0.068, -0.02]}
-            width={0.006}
-            height={0.032}
-            length={0.048}
-            materials={["opticFrameMat"]}
-          />
-          <ViroBox
-            position={[0.018, 0.068, -0.02]}
-            width={0.006}
-            height={0.032}
-            length={0.048}
-            materials={["opticFrameMat"]}
-          />
-          <ViroBox
-            position={[0, 0.086, -0.02]}
-            width={0.042}
-            height={0.006}
-            length={0.048}
-            materials={["opticFrameMat"]}
-          />
-          {/* Optic Lens */}
-          <ViroBox
-            position={[0, 0.068, -0.03]}
-            width={0.03}
-            height={0.028}
-            length={0.002}
-            materials={["opticGlassMat"]}
-          />
-          {/* Glowing Crimson Holographic Red-Dot Reticle */}
-          <ViroSphere
-            position={[0, 0.068, -0.02]}
-            radius={0.0018}
-            widthSegmentCount={8}
-            heightSegmentCount={8}
-            materials={["opticDotMat"]}
-          />
-        </ViroNode>
-      )}
-
-      {/* Muzzle Flash Geometry + Dynamic OmniLight */}
-      <ViroNode ref={flashNodeRef} position={[0, 0.016, -0.475]} visible={false}>
+      {/* Stylized Geometric Star/Chevron Muzzle Flash Burst (60ms pop) */}
+      <ViroNode
+        ref={flashNodeRef}
+        position={[
+          geoMeta.muzzlePosition[0],
+          geoMeta.muzzlePosition[1],
+          geoMeta.muzzlePosition[2],
+        ]}
+        visible={false}
+      >
         <ViroSphere
-          radius={0.028}
-          widthSegmentCount={10}
-          heightSegmentCount={10}
-          materials={["muzzleFlashMat"]}
+          radius={0.024}
+          widthSegmentCount={6}
+          heightSegmentCount={6}
+          materials={[muzzleMat]}
         />
         <ViroBox
           position={[0, 0, -0.015]}
-          width={0.095}
+          width={0.11}
+          height={0.012}
+          length={0.012}
+          materials={[muzzleMat]}
+        />
+        <ViroBox
+          position={[0, 0, -0.015]}
+          width={0.012}
+          height={0.11}
+          length={0.012}
+          materials={[muzzleMat]}
+        />
+        <ViroBox
+          position={[0, 0, -0.02]}
+          rotation={[0, 0, 45]}
+          width={0.075}
           height={0.01}
           length={0.01}
-          materials={["muzzleFlashMat"]}
+          materials={[muzzleMat]}
         />
         <ViroBox
-          position={[0, 0, -0.015]}
-          width={0.01}
-          height={0.095}
+          position={[0, 0, -0.02]}
+          rotation={[0, 0, -45]}
+          width={0.075}
+          height={0.01}
           length={0.01}
-          materials={["muzzleFlashMat"]}
+          materials={[muzzleMat]}
         />
       </ViroNode>
+
       <ViroOmniLight
         ref={flashLightRef}
-        position={[0, 0.03, -0.48]}
-        color="#ff3b52"
+        position={[
+          geoMeta.muzzlePosition[0],
+          geoMeta.muzzlePosition[1] + 0.02,
+          geoMeta.muzzlePosition[2] - 0.02,
+        ]}
+        color={spec.muzzleColor}
         intensity={0}
         attenuationStartDistance={0.1}
-        attenuationEndDistance={1.6}
+        attenuationEndDistance={1.8}
       />
     </ViroNode>
   );

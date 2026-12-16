@@ -15,6 +15,7 @@ import type {
   ViroTrackingState,
 } from "@reactvision/react-viro";
 import type { ViroGameLoopUpdateEvent } from "@reactvision/react-viro/dist/components/ViroGameLoop";
+import type { WeaponId } from "../game-core/weapons";
 import { WeaponRig } from "./WeaponRig";
 
 export const FLOOR_SCAN_REQUIRED_MS = 1500;
@@ -22,6 +23,7 @@ const FLOOR_HIT_GRACE_MS = 260;
 const FLOOR_SCAN_COOLDOWN_MS = 800;
 
 export interface CombatSceneAppProps {
+  readonly weaponId: WeaponId;
   readonly isAiming: boolean;
   readonly isReloading: boolean;
   readonly fireSequence: number;
@@ -182,6 +184,7 @@ const CombatARScene = (props: CombatARSceneProps = {}): React.JSX.Element => {
       <ViroGameLoop onUpdate={handleLoopUpdate} />
       <ViroARCamera>
         <WeaponRig
+          weaponId={appProps?.weaponId ?? "m4a1s"}
           isAiming={appProps?.isAiming ?? false}
           isReloading={appProps?.isReloading ?? false}
           fireSequence={appProps?.fireSequence ?? 0}

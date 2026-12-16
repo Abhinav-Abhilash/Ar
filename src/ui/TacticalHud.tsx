@@ -1,8 +1,14 @@
 import React from "react";
 import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
-import { CombatState, getAccuracyRatio } from "../game-core/combatEngine";
+import {
+  CombatState,
+  getAccuracyRatio,
+  LoadoutSlot,
+} from "../game-core/combatEngine";
+import { WEAPONS } from "../game-core/weapons";
 import { MONO_FONT, TACTICAL_COLORS } from "./tacticalTheme";
+import { WeaponIcon } from "./WeaponIcons";
 
 export type TacticalStatusBadge =
   | "RELOADING"
@@ -21,6 +27,8 @@ interface TacticalHudProps {
   readonly isPaused: boolean;
   readonly showDebugBoxes: boolean;
   readonly onTogglePause: () => void;
+  readonly onOpenArmory: () => void;
+  readonly onSwitchSlot: (slot: LoadoutSlot) => void;
   readonly onToggleAim: () => void;
   readonly onFirePressIn: () => void;
   readonly onFirePressOut: () => void;
@@ -46,6 +54,8 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
   isPaused,
   showDebugBoxes,
   onTogglePause,
+  onOpenArmory,
+  onSwitchSlot,
   onToggleAim,
   onFirePressIn,
   onFirePressOut,
@@ -56,6 +66,10 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
 }) => {
   const insets = useSafeAreaInsets();
   const hpRatio = Math.max(0, Math.min(1, combat.hp / combat.maxHp));
+  const shieldRatio =
+    combat.maxShieldHp > 0
+      ? Math.max(0, Math.min(1, combat.shieldHp / combat.maxShieldHp))
+      : 0;
   const ammoRatio = Math.max(
     0,
     Math.min(1, combat.magAmmo / combat.weapon.magSize)
@@ -68,15 +82,13 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
   const topPad = Math.max(insets.top, 12);
   const bottomPad = Math.max(insets.bottom, 14);
 
+  const primarySpec = WEAPONS[combat.primary.weaponId];
+  const sidearmSpec = WEAPONS[combat.sidearm.weaponId];
+
   return (
     <View pointerEvents="box-none" style={StyleSheet.absoluteFill}>
-      {/* Top-Left: Pause Trigger + Monospace Match Timer */}
-      <View
-        style={[
-          styles.topLeftGroup,
-          { top: topPad, left: leftPad },
-        ]}
-      >
+      {/* Top-Left: Pause Trigger + Match Timer + OPFOR HP */}
+      <View style={[styles.topLeftGroup, { top: topPad, left: leftPad }]}>
         <Pressable
           onPress={onTogglePause}
           style={({ pressed }) => [
@@ -107,7 +119,22 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
         )}
       </View>
 
-      {/* Top-Center: Dynamic Tactical Status Pill (only visible when active) */}
+      {/* Top-Right: Valorant-style ARMORY trigger */}
+      <View style={[styles.topRightGroup, { top: topPad, right: rightPad }]}>
+        <Pressable
+          onPress={onOpenArmory}
+          style={({ pressed }) => [
+            styles.glassPill,
+            styles.armoryBtn,
+            pressed && styles.pressedScale,
+          ]}
+        >
+          <View style={styles.armoryAccent} />
+          <Text style={styles.armoryText}>ARMORY</Text>
+        </Pressable>
+      </View>
+
+      {/* Top-Center: Conditional Tactical Status Pill */}
       {statusBadge !== null && (
         <View
           pointerEvents="none"
@@ -117,7 +144,7 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
             style={[
               styles.glassPill,
               styles.statusPill,
-              statusBadge === "+1 MAGAZINE" && styles.statusPillEmerald,
+              statusBadge === "+1 MAGAZINE" && styles.statusPillTeal,
               statusBadge === "KEEP TARGET IN VIEW" && styles.statusPillAmber,
             ]}
           >
@@ -136,31 +163,53 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
         </View>
       )}
 
-      {/* Left Edge: Slim Vertical HP Bar + Circular Glass AIM Toggle */}
+      {/* Left Edge: HP + Shield Bars & Circular Glass AIM Toggle */}
       <View
         pointerEvents="box-none"
-        style={[
-          styles.leftEdgeColumn,
-          { left: leftPad, bottom: bottomPad },
-        ]}
+        style={[styles.leftEdgeColumn, { left: leftPad, bottom: bottomPad }]}
       >
-        <View style={styles.verticalMeterPanel}>
-          <View style={styles.meterTrack}>
-            <View
-              style={[
-                styles.meterFill,
-                {
-                  height: `${Math.round(hpRatio * 100)}%`,
-                  backgroundColor:
-                    hpRatio <= 0.25
-                      ? TACTICAL_COLORS.crimson
-                      : TACTICAL_COLORS.white,
-                },
-              ]}
-            />
+        <View style={styles.vitalsRow}>
+          <View style={styles.verticalMeterPanel}>
+            <View style={styles.meterTrack}>
+              <View
+                style={[
+                  styles.meterFill,
+                  {
+                    height: `${Math.round(hpRatio * 100)}%`,
+                    backgroundColor:
+                      hpRatio <= 0.35
+                        ? TACTICAL_COLORS.coral
+                        : TACTICAL_COLORS.white,
+                  },
+                ]}
+              />
+            </View>
+            <Text style={styles.meterReadout}>{combat.hp}</Text>
+            <Text style={styles.meterCaption}>HP</Text>
           </View>
-          <Text style={styles.meterReadout}>{combat.hp}</Text>
-          <Text style={styles.meterCaption}>HP</Text>
+
+          <View style={[styles.verticalMeterPanel, styles.shieldMeterPanel]}>
+            <View style={styles.meterTrack}>
+              <View
+                style={[
+                  styles.meterFill,
+                  {
+                    height: `${Math.round(shieldRatio * 100)}%`,
+                    backgroundColor: TACTICAL_COLORS.teal,
+                  },
+                ]}
+              />
+            </View>
+            <Text
+              style={[
+                styles.meterReadout,
+                { color: combat.shieldHp > 0 ? TACTICAL_COLORS.teal : TACTICAL_COLORS.textMuted },
+              ]}
+            >
+              {combat.shieldHp}
+            </Text>
+            <Text style={styles.meterCaption}>SHD</Text>
+          </View>
         </View>
 
         <Pressable
@@ -175,7 +224,7 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
           <Text
             style={[
               styles.circleButtonLabel,
-              combat.isAiming && { color: TACTICAL_COLORS.crimson },
+              combat.isAiming && { color: TACTICAL_COLORS.coral },
             ]}
           >
             AIM
@@ -183,75 +232,137 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
         </Pressable>
       </View>
 
-      {/* Right Edge: Slim Vertical Ammo Bar + Circular FIRE & RELOAD */}
+      {/* Right Edge: Primary/Sidearm Quick-Swap + Ammo Bar + FIRE & RLD */}
       <View
         pointerEvents="box-none"
-        style={[
-          styles.rightEdgeColumn,
-          { right: rightPad, bottom: bottomPad },
-        ]}
+        style={[styles.rightEdgeAnchor, { right: rightPad, bottom: bottomPad }]}
       >
-        <View style={styles.rightControlsRow}>
+        {/* Bottom-Right Primary / Sidearm Quick-Swap Pill */}
+        <View style={styles.quickSwapPill}>
           <Pressable
-            onPress={onReloadPress}
-            disabled={
-              combat.isReloading ||
-              combat.magAmmo >= combat.weapon.magSize ||
-              combat.reserveAmmo <= 0
-            }
+            onPress={() => onSwitchSlot("primary")}
             style={({ pressed }) => [
-              styles.circleButton,
-              styles.reloadButton,
-              (combat.isReloading ||
-                combat.magAmmo >= combat.weapon.magSize ||
-                combat.reserveAmmo <= 0) &&
-                styles.disabledButton,
+              styles.quickSwapTab,
+              combat.activeSlot === "primary" && styles.quickSwapTabActive,
               pressed && styles.pressedScale,
             ]}
           >
-            <Text style={styles.smallCircleLabel}>
-              {combat.isReloading ? "..." : "RLD"}
+            <WeaponIcon
+              weaponId={primarySpec.id}
+              width={48}
+              height={17}
+              color={
+                combat.activeSlot === "primary"
+                  ? TACTICAL_COLORS.white
+                  : TACTICAL_COLORS.textMuted
+              }
+              accentColor={TACTICAL_COLORS.teal}
+            />
+            <Text
+              style={[
+                styles.quickSwapText,
+                combat.activeSlot === "primary" && { color: TACTICAL_COLORS.teal },
+              ]}
+            >
+              {primarySpec.name.toUpperCase()}
             </Text>
           </Pressable>
 
+          <View style={styles.quickSwapDivider} />
+
           <Pressable
-            onPressIn={onFirePressIn}
-            onPressOut={onFirePressOut}
+            onPress={() => onSwitchSlot("sidearm")}
             style={({ pressed }) => [
-              styles.circleButton,
-              styles.fireButton,
-              pressed && styles.fireButtonPressed,
+              styles.quickSwapTab,
+              combat.activeSlot === "sidearm" && styles.quickSwapTabActive,
+              pressed && styles.pressedScale,
             ]}
           >
-            <View style={styles.fireInnerRing}>
-              <Text style={styles.fireLabel}>FIRE</Text>
-            </View>
+            <WeaponIcon
+              weaponId={sidearmSpec.id}
+              width={40}
+              height={16}
+              color={
+                combat.activeSlot === "sidearm"
+                  ? TACTICAL_COLORS.white
+                  : TACTICAL_COLORS.textMuted
+              }
+              accentColor={TACTICAL_COLORS.teal}
+            />
+            <Text
+              style={[
+                styles.quickSwapText,
+                combat.activeSlot === "sidearm" && { color: TACTICAL_COLORS.teal },
+              ]}
+            >
+              {sidearmSpec.name.toUpperCase()}
+            </Text>
           </Pressable>
         </View>
 
-        <View style={styles.verticalMeterPanel}>
-          <View style={styles.meterTrack}>
-            <View
-              style={[
-                styles.meterFill,
-                {
-                  height: `${Math.round(ammoRatio * 100)}%`,
-                  backgroundColor: isMagEmpty
-                    ? TACTICAL_COLORS.crimson
-                    : TACTICAL_COLORS.white,
-                },
+        <View style={styles.rightControlsAndAmmo}>
+          <View style={styles.rightControlsRow}>
+            <Pressable
+              onPress={onReloadPress}
+              disabled={
+                combat.isReloading ||
+                combat.magAmmo >= combat.weapon.magSize ||
+                combat.reserveAmmo <= 0
+              }
+              style={({ pressed }) => [
+                styles.circleButton,
+                styles.reloadButton,
+                (combat.isReloading ||
+                  combat.magAmmo >= combat.weapon.magSize ||
+                  combat.reserveAmmo <= 0) &&
+                  styles.disabledButton,
+                pressed && styles.pressedScale,
               ]}
-            />
+            >
+              <Text style={styles.smallCircleLabel}>
+                {combat.isReloading ? "..." : "RLD"}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPressIn={onFirePressIn}
+              onPressOut={onFirePressOut}
+              style={({ pressed }) => [
+                styles.circleButton,
+                styles.fireButton,
+                pressed && styles.fireButtonPressed,
+              ]}
+            >
+              <View style={styles.fireInnerRing}>
+                <Text style={styles.fireLabel}>FIRE</Text>
+              </View>
+            </Pressable>
           </View>
-          <Text
-            style={[
-              styles.meterReadout,
-              isMagEmpty && { color: TACTICAL_COLORS.crimson },
-            ]}
-          >
-            {combat.magAmmo}
-          </Text>
-          <Text style={styles.meterCaption}>/ {combat.reserveAmmo}</Text>
+
+          <View style={styles.verticalMeterPanel}>
+            <View style={styles.meterTrack}>
+              <View
+                style={[
+                  styles.meterFill,
+                  {
+                    height: `${Math.round(ammoRatio * 100)}%`,
+                    backgroundColor: isMagEmpty
+                      ? TACTICAL_COLORS.coral
+                      : TACTICAL_COLORS.white,
+                  },
+                ]}
+              />
+            </View>
+            <Text
+              style={[
+                styles.meterReadout,
+                isMagEmpty && { color: TACTICAL_COLORS.coral },
+              ]}
+            >
+              {combat.magAmmo}
+            </Text>
+            <Text style={styles.meterCaption}>/ {combat.reserveAmmo}</Text>
+          </View>
         </View>
       </View>
 
@@ -279,7 +390,7 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
                 <Text
                   style={[
                     styles.debugIconText,
-                    showDebugBoxes && { color: TACTICAL_COLORS.emerald },
+                    showDebugBoxes && { color: TACTICAL_COLORS.teal },
                   ]}
                 >
                   [DBG]
@@ -289,7 +400,9 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
 
             <View style={styles.telemetryGrid}>
               <View style={styles.telemetryCell}>
-                <Text style={styles.telemetryValue}>{combat.telemetry.shotsFired}</Text>
+                <Text style={styles.telemetryValue}>
+                  {combat.telemetry.shotsFired}
+                </Text>
                 <Text style={styles.telemetryLabel}>FIRED</Text>
               </View>
               <View style={styles.telemetryCell}>
@@ -297,11 +410,15 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
                 <Text style={styles.telemetryLabel}>ACCURACY</Text>
               </View>
               <View style={styles.telemetryCell}>
-                <Text style={styles.telemetryValue}>{combat.telemetry.headshots}</Text>
+                <Text style={styles.telemetryValue}>
+                  {combat.telemetry.headshots}
+                </Text>
                 <Text style={styles.telemetryLabel}>HEADSHOTS</Text>
               </View>
               <View style={styles.telemetryCell}>
-                <Text style={styles.telemetryValue}>{combat.telemetry.totalDamage}</Text>
+                <Text style={styles.telemetryValue}>
+                  {combat.telemetry.totalDamage}
+                </Text>
                 <Text style={styles.telemetryLabel}>DAMAGE</Text>
               </View>
             </View>
@@ -351,11 +468,16 @@ const styles = StyleSheet.create({
     alignItems: "center",
     gap: 8,
   },
+  topRightGroup: {
+    position: "absolute",
+    flexDirection: "row",
+    alignItems: "center",
+  },
   glassPill: {
     backgroundColor: TACTICAL_COLORS.glassBg,
     borderWidth: 1,
     borderColor: TACTICAL_COLORS.glassBorder,
-    borderRadius: 10,
+    borderRadius: 6,
   },
   pauseBtn: {
     width: 38,
@@ -384,13 +506,13 @@ const styles = StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 6,
-    borderColor: "rgba(255, 36, 58, 0.45)",
+    borderColor: "rgba(255, 70, 85, 0.55)",
   },
   opforLabel: {
     fontFamily: MONO_FONT,
     fontSize: 9,
     fontWeight: "700",
-    color: TACTICAL_COLORS.crimson,
+    color: TACTICAL_COLORS.coral,
     letterSpacing: 1.0,
   },
   opforHpText: {
@@ -406,6 +528,27 @@ const styles = StyleSheet.create({
     color: TACTICAL_COLORS.textPrimary,
     letterSpacing: 1.2,
   },
+  armoryBtn: {
+    height: 34,
+    paddingHorizontal: 12,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 7,
+    borderColor: TACTICAL_COLORS.teal,
+  },
+  armoryAccent: {
+    width: 4,
+    height: 14,
+    backgroundColor: TACTICAL_COLORS.teal,
+    transform: [{ skewX: "-14deg" }],
+  },
+  armoryText: {
+    fontFamily: MONO_FONT,
+    fontSize: 11,
+    fontWeight: "900",
+    color: TACTICAL_COLORS.teal,
+    letterSpacing: 1.3,
+  },
   topCenterAnchor: {
     position: "absolute",
     left: 0,
@@ -418,8 +561,8 @@ const styles = StyleSheet.create({
     alignItems: "center",
     minWidth: 160,
   },
-  statusPillEmerald: {
-    borderColor: TACTICAL_COLORS.emerald,
+  statusPillTeal: {
+    borderColor: TACTICAL_COLORS.teal,
   },
   statusPillAmber: {
     borderColor: TACTICAL_COLORS.amber,
@@ -436,20 +579,58 @@ const styles = StyleSheet.create({
     width: 132,
     height: 3,
     borderRadius: 1.5,
-    backgroundColor: "rgba(255, 255, 255, 0.16)",
+    backgroundColor: "rgba(226, 232, 240, 0.16)",
     overflow: "hidden",
   },
   scanBarFill: {
     height: "100%",
-    backgroundColor: TACTICAL_COLORS.emerald,
+    backgroundColor: TACTICAL_COLORS.teal,
   },
   leftEdgeColumn: {
     position: "absolute",
-    alignItems: "center",
-    gap: 14,
+    alignItems: "flex-start",
+    gap: 12,
   },
-  rightEdgeColumn: {
+  vitalsRow: {
+    flexDirection: "row",
+    gap: 6,
+  },
+  rightEdgeAnchor: {
     position: "absolute",
+    alignItems: "flex-end",
+    gap: 10,
+  },
+  quickSwapPill: {
+    flexDirection: "row",
+    alignItems: "center",
+    backgroundColor: TACTICAL_COLORS.glassBg,
+    borderWidth: 1,
+    borderColor: TACTICAL_COLORS.glassBorder,
+    borderRadius: 6,
+    overflow: "hidden",
+  },
+  quickSwapTab: {
+    paddingHorizontal: 9,
+    paddingVertical: 5,
+    alignItems: "center",
+    gap: 2,
+  },
+  quickSwapTabActive: {
+    backgroundColor: TACTICAL_COLORS.tealGlow,
+  },
+  quickSwapDivider: {
+    width: 1,
+    height: 24,
+    backgroundColor: TACTICAL_COLORS.glassBorder,
+  },
+  quickSwapText: {
+    fontFamily: MONO_FONT,
+    fontSize: 8,
+    fontWeight: "800",
+    color: TACTICAL_COLORS.textMuted,
+    letterSpacing: 0.6,
+  },
+  rightControlsAndAmmo: {
     flexDirection: "row",
     alignItems: "flex-end",
     gap: 14,
@@ -460,23 +641,26 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   verticalMeterPanel: {
-    width: 48,
-    paddingVertical: 10,
-    paddingHorizontal: 6,
+    width: 46,
+    paddingVertical: 9,
+    paddingHorizontal: 5,
     alignItems: "center",
     backgroundColor: TACTICAL_COLORS.glassBg,
     borderWidth: 1,
     borderColor: TACTICAL_COLORS.glassBorder,
-    borderRadius: 12,
+    borderRadius: 6,
+  },
+  shieldMeterPanel: {
+    borderColor: "rgba(45, 212, 191, 0.35)",
   },
   meterTrack: {
     width: 5,
-    height: 86,
+    height: 78,
     borderRadius: 2.5,
-    backgroundColor: "rgba(255, 255, 255, 0.14)",
+    backgroundColor: "rgba(226, 232, 240, 0.14)",
     justifyContent: "flex-end",
     overflow: "hidden",
-    marginBottom: 8,
+    marginBottom: 7,
   },
   meterFill: {
     width: "100%",
@@ -484,13 +668,13 @@ const styles = StyleSheet.create({
   },
   meterReadout: {
     fontFamily: MONO_FONT,
-    fontSize: 13,
-    fontWeight: "700",
+    fontSize: 12,
+    fontWeight: "800",
     color: TACTICAL_COLORS.textPrimary,
   },
   meterCaption: {
     fontFamily: MONO_FONT,
-    fontSize: 9,
+    fontSize: 8,
     color: TACTICAL_COLORS.textMuted,
     marginTop: 1,
   },
@@ -502,57 +686,57 @@ const styles = StyleSheet.create({
     borderColor: TACTICAL_COLORS.glassBorder,
   },
   aimButton: {
-    width: 62,
-    height: 62,
-    borderRadius: 31,
+    width: 60,
+    height: 60,
+    borderRadius: 30,
   },
   aimButtonActive: {
-    borderColor: TACTICAL_COLORS.crimson,
+    borderColor: TACTICAL_COLORS.coral,
     backgroundColor: TACTICAL_COLORS.crimsonGlow,
   },
   circleButtonLabel: {
     fontFamily: MONO_FONT,
     fontSize: 12,
-    fontWeight: "700",
+    fontWeight: "800",
     color: TACTICAL_COLORS.textPrimary,
     letterSpacing: 1.1,
   },
   reloadButton: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
+    width: 50,
+    height: 50,
+    borderRadius: 25,
   },
   smallCircleLabel: {
     fontFamily: MONO_FONT,
     fontSize: 11,
-    fontWeight: "700",
+    fontWeight: "800",
     color: TACTICAL_COLORS.textPrimary,
     letterSpacing: 0.9,
   },
   fireButton: {
-    width: 78,
-    height: 78,
-    borderRadius: 39,
+    width: 76,
+    height: 76,
+    borderRadius: 38,
     borderColor: TACTICAL_COLORS.glassBorderActive,
   },
   fireButtonPressed: {
-    borderColor: TACTICAL_COLORS.crimson,
+    borderColor: TACTICAL_COLORS.coral,
     backgroundColor: TACTICAL_COLORS.crimsonGlow,
     transform: [{ scale: 0.94 }],
   },
   fireInnerRing: {
-    width: 64,
-    height: 64,
-    borderRadius: 32,
+    width: 62,
+    height: 62,
+    borderRadius: 31,
     borderWidth: 1,
-    borderColor: "rgba(255, 255, 255, 0.28)",
+    borderColor: "rgba(226, 232, 240, 0.28)",
     alignItems: "center",
     justifyContent: "center",
   },
   fireLabel: {
     fontFamily: MONO_FONT,
     fontSize: 12,
-    fontWeight: "800",
+    fontWeight: "900",
     color: TACTICAL_COLORS.textPrimary,
     letterSpacing: 1.4,
   },
@@ -564,17 +748,17 @@ const styles = StyleSheet.create({
   },
   modalBackdrop: {
     flex: 1,
-    backgroundColor: "rgba(0, 0, 0, 0.68)",
+    backgroundColor: "rgba(7, 11, 16, 0.74)",
     alignItems: "center",
     justifyContent: "center",
     padding: 24,
   },
   modalCard: {
-    width: 340,
+    width: 350,
     backgroundColor: TACTICAL_COLORS.glassBgStrong,
     borderWidth: 1,
     borderColor: TACTICAL_COLORS.glassBorder,
-    borderRadius: 16,
+    borderRadius: 8,
     padding: 18,
   },
   modalHeader: {
@@ -586,19 +770,19 @@ const styles = StyleSheet.create({
   modalTitle: {
     fontFamily: MONO_FONT,
     fontSize: 14,
-    fontWeight: "700",
+    fontWeight: "800",
     color: TACTICAL_COLORS.textPrimary,
     letterSpacing: 1.5,
   },
   debugIconButton: {
     paddingHorizontal: 8,
     paddingVertical: 4,
-    borderRadius: 6,
+    borderRadius: 4,
     borderWidth: 1,
     borderColor: TACTICAL_COLORS.glassBorder,
   },
   debugIconButtonActive: {
-    borderColor: TACTICAL_COLORS.emerald,
+    borderColor: TACTICAL_COLORS.teal,
   },
   debugIconText: {
     fontFamily: MONO_FONT,
@@ -622,7 +806,7 @@ const styles = StyleSheet.create({
   telemetryValue: {
     fontFamily: MONO_FONT,
     fontSize: 16,
-    fontWeight: "700",
+    fontWeight: "800",
     color: TACTICAL_COLORS.textPrimary,
   },
   telemetryLabel: {
@@ -639,21 +823,21 @@ const styles = StyleSheet.create({
   modalBtnPrimary: {
     flex: 1,
     paddingVertical: 11,
-    borderRadius: 10,
-    backgroundColor: TACTICAL_COLORS.white,
+    borderRadius: 4,
+    backgroundColor: TACTICAL_COLORS.teal,
     alignItems: "center",
   },
   modalBtnPrimaryText: {
     fontFamily: MONO_FONT,
     fontSize: 12,
-    fontWeight: "800",
-    color: "#050505",
+    fontWeight: "900",
+    color: "#0B1016",
     letterSpacing: 1.2,
   },
   modalBtnSecondary: {
-    paddingHorizontal: 18,
+    paddingHorizontal: 16,
     paddingVertical: 11,
-    borderRadius: 10,
+    borderRadius: 4,
     borderWidth: 1,
     borderColor: TACTICAL_COLORS.glassBorder,
     alignItems: "center",

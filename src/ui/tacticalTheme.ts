@@ -1,16 +1,20 @@
 import { Platform } from "react-native";
 
 export const TACTICAL_COLORS = {
-  glassBg: "rgba(5, 5, 5, 0.72)",
-  glassBgStrong: "rgba(5, 5, 5, 0.88)",
-  glassBorder: "rgba(255, 255, 255, 0.16)",
-  glassBorderActive: "rgba(255, 255, 255, 0.45)",
-  textPrimary: "#F5F7FA",
-  textMuted: "rgba(245, 247, 250, 0.62)",
-  crimson: "#FF243A",
-  crimsonGlow: "rgba(255, 36, 58, 0.32)",
-  amber: "#FFB020",
-  emerald: "#2BE38A",
+  glassBg: "rgba(11, 16, 22, 0.82)",
+  glassBgStrong: "rgba(11, 16, 22, 0.94)",
+  glassCard: "rgba(28, 34, 43, 0.72)",
+  glassBorder: "rgba(226, 232, 240, 0.16)",
+  glassBorderActive: "rgba(45, 212, 191, 0.72)",
+  textPrimary: "#E2E8F0",
+  textMuted: "rgba(226, 232, 240, 0.62)",
+  teal: "#2DD4BF",
+  tealGlow: "rgba(45, 212, 191, 0.22)",
+  coral: "#FF4655",
+  crimson: "#FF4655",
+  crimsonGlow: "rgba(255, 70, 85, 0.28)",
+  amber: "#F59E0B",
+  emerald: "#2DD4BF",
   white: "#FFFFFF",
 } as const;
 

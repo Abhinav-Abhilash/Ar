@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import { Animated, StyleSheet, Text, View } from "react-native";
-import type { HitZone } from "../game-core/weapons";
+import type { RecoilState } from "../game-core/combatEngine";
+import type { HitZone, RangeBand } from "../game-core/weapons";
 import { HEADSHOT_ZONE_RATIO } from "../vision/hitCheck";
 import type { TrackedPerson } from "../vision/PersonTracker";
 import { MONO_FONT, TACTICAL_COLORS } from "./tacticalTheme";
@@ -12,6 +13,7 @@ export interface DamagePopup {
   readonly damage: number;
   readonly burstTotal: number;
   readonly zone: HitZone;
+  readonly rangeBand: RangeBand | null;
 }
 
 export interface HitMarkerState {
@@ -23,6 +25,9 @@ interface CrosshairOverlayProps {
   readonly viewportWidth: number;
   readonly viewportHeight: number;
   readonly isAiming: boolean;
+  readonly recoil: RecoilState;
+  readonly hitConeRadius: number;
+  readonly hideBaseCrosshair: boolean;
   readonly hitMarker: HitMarkerState | null;
   readonly damagePopups: readonly DamagePopup[];
   readonly showDebugBoxes: boolean;
@@ -35,26 +40,27 @@ const DamagePopupItem: React.FC<{ popup: DamagePopup }> = ({ popup }) => {
   useEffect(() => {
     Animated.timing(anim, {
       toValue: 1,
-      duration: 620,
+      duration: 640,
       useNativeDriver: true,
     }).start();
   }, [anim]);
 
   const translateY = anim.interpolate({
     inputRange: [0, 1],
-    outputRange: [0, -34],
+    outputRange: [0, -38],
   });
   const opacity = anim.interpolate({
-    inputRange: [0, 0.15, 0.75, 1],
+    inputRange: [0, 0.14, 0.76, 1],
     outputRange: [0, 1, 1, 0],
   });
   const scale = anim.interpolate({
     inputRange: [0, 0.2, 1],
-    outputRange: [0.82, 1.08, 0.96],
+    outputRange: [0.8, 1.12, 0.96],
   });
 
   const isHeadshot = popup.zone === "HEADSHOT";
-  const color = isHeadshot ? TACTICAL_COLORS.crimson : TACTICAL_COLORS.white;
+  const color = isHeadshot ? TACTICAL_COLORS.coral : TACTICAL_COLORS.white;
+  const rangeLabel = popup.rangeBand ? popup.rangeBand.toUpperCase() : "";
 
   return (
     <Animated.View
@@ -62,17 +68,22 @@ const DamagePopupItem: React.FC<{ popup: DamagePopup }> = ({ popup }) => {
       style={[
         styles.popupContainer,
         {
-          left: popup.x - 42,
-          top: popup.y - 42,
+          left: popup.x - 48,
+          top: popup.y - 48,
           opacity,
           transform: [{ translateY }, { scale }],
         },
       ]}
     >
       <Text style={[styles.popupDamage, { color }]}>{popup.damage}</Text>
-      {popup.burstTotal > popup.damage && (
-        <Text style={styles.popupBurst}>BURST {popup.burstTotal}</Text>
-      )}
+      <View style={styles.popupMetaRow}>
+        {rangeLabel !== "" && (
+          <Text style={styles.popupRange}>{rangeLabel}</Text>
+        )}
+        {popup.burstTotal > popup.damage && (
+          <Text style={styles.popupBurst}>×{popup.burstTotal}</Text>
+        )}
+      </View>
     </Animated.View>
   );
 };
@@ -81,6 +92,9 @@ export const CrosshairOverlay: React.FC<CrosshairOverlayProps> = ({
   viewportWidth,
   viewportHeight,
   isAiming,
+  recoil,
+  hitConeRadius,
+  hideBaseCrosshair,
   hitMarker,
   damagePopups,
   showDebugBoxes,
@@ -92,7 +106,7 @@ export const CrosshairOverlay: React.FC<CrosshairOverlayProps> = ({
   useEffect(() => {
     Animated.timing(adsAnim, {
       toValue: isAiming ? 1 : 0,
-      duration: 140,
+      duration: 130,
       useNativeDriver: true,
     }).start();
   }, [adsAnim, isAiming]);
@@ -109,18 +123,21 @@ export const CrosshairOverlay: React.FC<CrosshairOverlayProps> = ({
     }).start();
   }, [hitAnim, hitMarker]);
 
-  const cx = viewportWidth * 0.5;
-  const cy = viewportHeight * 0.5;
+  const rx = viewportWidth * 0.5 + recoil.offsetX;
+  const ry = viewportHeight * 0.5 - recoil.offsetY;
 
+  const bloomScale = 1 + recoil.bloom * 0.45;
   const reticleScale = adsAnim.interpolate({
     inputRange: [0, 1],
-    outputRange: [1, 0.56],
+    outputRange: [1 * bloomScale, 0.58 * bloomScale],
   });
 
   const hitMarkerColor =
     hitMarker?.zone === "HEADSHOT"
-      ? TACTICAL_COLORS.crimson
-      : TACTICAL_COLORS.white;
+      ? TACTICAL_COLORS.coral
+      : TACTICAL_COLORS.teal;
+
+  const isWideShotgunCone = hitConeRadius >= 24;
 
   return (
     <View pointerEvents="none" style={StyleSheet.absoluteFill}>
@@ -145,50 +162,68 @@ export const CrosshairOverlay: React.FC<CrosshairOverlayProps> = ({
               <View style={[styles.debugHeadLine, { top: headLineY }]} />
               <View style={styles.debugLabelPill}>
                 <Text style={styles.debugLabelText}>
-                  {person.slotId.toUpperCase()} {Math.round(person.confidence * 100)}%
+                  {person.slotId.toUpperCase()}{" "}
+                  {Math.round(person.confidence * 100)}%
                 </Text>
               </View>
             </View>
           );
         })}
 
-      {/* Center Minimalist Crosshair */}
-      <Animated.View
-        style={[
-          styles.crosshairAnchor,
-          {
-            left: cx - 18,
-            top: cy - 18,
-            transform: [{ scale: reticleScale }],
-          },
-        ]}
-      >
-        <View style={[styles.tick, styles.tickTop]} />
-        <View style={[styles.tick, styles.tickBottom]} />
-        <View style={[styles.tick, styles.tickLeft]} />
-        <View style={[styles.tick, styles.tickRight]} />
-        <View
+      {/* Stylized Recoiled Crosshair */}
+      {!hideBaseCrosshair && (
+        <Animated.View
           style={[
-            styles.centerDot,
-            isAiming && { backgroundColor: TACTICAL_COLORS.crimson },
+            styles.crosshairAnchor,
+            {
+              left: rx - 20,
+              top: ry - 20,
+              transform: [{ scale: reticleScale }],
+            },
           ]}
-        />
-      </Animated.View>
+        >
+          {isWideShotgunCone ? (
+            <View
+              style={[
+                styles.shotgunRing,
+                {
+                  width: Math.min(84, hitConeRadius * 1.4),
+                  height: Math.min(84, hitConeRadius * 1.4),
+                  borderRadius: Math.min(42, hitConeRadius * 0.7),
+                },
+              ]}
+            />
+          ) : (
+            <>
+              <View style={[styles.tick, styles.tickTop]} />
+              <View style={[styles.tick, styles.tickBottom]} />
+              <View style={[styles.tick, styles.tickLeft]} />
+              <View style={[styles.tick, styles.tickRight]} />
+            </>
+          )}
+          <View
+            style={[
+              styles.centerDot,
+              isAiming && { backgroundColor: TACTICAL_COLORS.coral },
+            ]}
+          />
+        </Animated.View>
+      )}
 
-      {/* Crisp X Hit-Marker Flash */}
+      {/* Animated Geometric X Hit-Marker Flash */}
       {hitMarker && (
         <Animated.View
           style={[
             styles.hitMarkerAnchor,
             {
-              left: cx - 14,
-              top: cy - 14,
+              left: rx - 15,
+              top: ry - 15,
               opacity: hitAnim,
               transform: [
                 {
                   scale: hitAnim.interpolate({
                     inputRange: [0, 1],
-                    outputRange: [0.85, 1.15],
+                    outputRange: [0.85, 1.2],
                   }),
                 },
               ],
@@ -212,7 +247,7 @@ export const CrosshairOverlay: React.FC<CrosshairOverlayProps> = ({
         </Animated.View>
       )}
 
-      {/* Floating Damage & Cumulative Burst Popups */}
+      {/* Floating Damage + Range Tag + Burst Readout */}
       {damagePopups.map((popup) => (
         <DamagePopupItem key={popup.id} popup={popup} />
       ))}
@@ -223,52 +258,57 @@ export const CrosshairOverlay: React.FC<CrosshairOverlayProps> = ({
 const styles = StyleSheet.create({
   crosshairAnchor: {
     position: "absolute",
-    width: 36,
-    height: 36,
+    width: 40,
+    height: 40,
     alignItems: "center",
     justifyContent: "center",
   },
   tick: {
     position: "absolute",
-    backgroundColor: "rgba(255, 255, 255, 0.9)",
+    backgroundColor: TACTICAL_COLORS.teal,
   },
   tickTop: {
-    width: 1.5,
-    height: 7,
+    width: 2,
+    height: 8,
     top: 2,
   },
   tickBottom: {
-    width: 1.5,
-    height: 7,
+    width: 2,
+    height: 8,
     bottom: 2,
   },
   tickLeft: {
-    width: 7,
-    height: 1.5,
+    width: 8,
+    height: 2,
     left: 2,
   },
   tickRight: {
-    width: 7,
-    height: 1.5,
+    width: 8,
+    height: 2,
     right: 2,
   },
+  shotgunRing: {
+    position: "absolute",
+    borderWidth: 1.5,
+    borderColor: "rgba(45, 212, 191, 0.72)",
+  },
   centerDot: {
-    width: 3,
-    height: 3,
-    borderRadius: 1.5,
+    width: 3.5,
+    height: 3.5,
+    borderRadius: 2,
     backgroundColor: TACTICAL_COLORS.white,
   },
   hitMarkerAnchor: {
     position: "absolute",
-    width: 28,
-    height: 28,
+    width: 30,
+    height: 30,
     alignItems: "center",
     justifyContent: "center",
   },
   hitSlash: {
     position: "absolute",
-    width: 20,
-    height: 2,
+    width: 22,
+    height: 2.5,
     borderRadius: 1,
   },
   hitSlashA: {
@@ -279,37 +319,49 @@ const styles = StyleSheet.create({
   },
   popupContainer: {
     position: "absolute",
-    width: 84,
+    width: 96,
     alignItems: "center",
   },
   popupDamage: {
     fontFamily: MONO_FONT,
-    fontSize: 18,
-    fontWeight: "700",
+    fontSize: 19,
+    fontWeight: "900",
     letterSpacing: 0.6,
     textShadowColor: "rgba(0, 0, 0, 0.95)",
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 3,
   },
+  popupMetaRow: {
+    flexDirection: "row",
+    gap: 5,
+    alignItems: "center",
+  },
+  popupRange: {
+    fontFamily: MONO_FONT,
+    fontSize: 8,
+    fontWeight: "800",
+    color: TACTICAL_COLORS.teal,
+    letterSpacing: 0.9,
+  },
   popupBurst: {
     fontFamily: MONO_FONT,
-    fontSize: 10,
-    fontWeight: "600",
+    fontSize: 9,
+    fontWeight: "700",
     color: TACTICAL_COLORS.textMuted,
-    letterSpacing: 0.8,
+    letterSpacing: 0.7,
   },
   debugBox: {
     position: "absolute",
     borderWidth: 1.5,
-    borderColor: "rgba(43, 227, 138, 0.85)",
-    backgroundColor: "rgba(43, 227, 138, 0.05)",
+    borderColor: TACTICAL_COLORS.teal,
+    backgroundColor: "rgba(45, 212, 191, 0.06)",
   },
   debugHeadLine: {
     position: "absolute",
     left: 0,
     right: 0,
     height: 1.5,
-    backgroundColor: TACTICAL_COLORS.crimson,
+    backgroundColor: TACTICAL_COLORS.coral,
   },
   debugLabelPill: {
     position: "absolute",
@@ -319,12 +371,12 @@ const styles = StyleSheet.create({
     paddingVertical: 1,
     backgroundColor: TACTICAL_COLORS.glassBgStrong,
     borderWidth: 1,
-    borderColor: "rgba(43, 227, 138, 0.7)",
+    borderColor: TACTICAL_COLORS.teal,
   },
   debugLabelText: {
     fontFamily: MONO_FONT,
     fontSize: 9,
-    color: TACTICAL_COLORS.emerald,
+    color: TACTICAL_COLORS.teal,
     letterSpacing: 0.5,
   },
 });
