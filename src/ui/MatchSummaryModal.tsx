@@ -3,14 +3,14 @@ import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
 import type { MatchEndReason, PlayerMatchStats } from "../net/MultiplayerClient";
 import { MONO_FONT, TACTICAL_COLORS } from "./tacticalTheme";
 
-export interface PostMatchSummary {
+export interface MatchSummary {
   readonly outcome: "VICTORY" | "DEFEAT" | "DRAW";
   readonly reason: MatchEndReason;
   readonly localStats: PlayerMatchStats;
 }
 
-interface PostMatchOverlayProps {
-  readonly summary: PostMatchSummary | null;
+interface MatchSummaryModalProps {
+  readonly summary: MatchSummary | null;
   readonly rematchRequested: boolean;
   readonly rematchReadyCount: number;
   readonly totalPlayers: number;
@@ -29,7 +29,7 @@ function formatReason(reason: MatchEndReason): string {
   }
 }
 
-export const PostMatchOverlay: React.FC<PostMatchOverlayProps> = ({
+export const MatchSummaryModal: React.FC<MatchSummaryModalProps> = ({
   summary,
   rematchRequested,
   rematchReadyCount,
@@ -43,18 +43,21 @@ export const PostMatchOverlay: React.FC<PostMatchOverlayProps> = ({
 
   const isVictory = summary.outcome === "VICTORY";
   const accentColor = isVictory
-    ? TACTICAL_COLORS.emerald
+    ? TACTICAL_COLORS.teal
     : summary.outcome === "DEFEAT"
-      ? TACTICAL_COLORS.crimson
+      ? TACTICAL_COLORS.coral
       : TACTICAL_COLORS.amber;
 
   return (
     <Modal visible transparent animationType="fade" statusBarTranslucent>
       <View style={styles.backdrop}>
         <View style={[styles.card, { borderColor: accentColor }]}>
-          <Text style={[styles.outcomeTitle, { color: accentColor }]}>
-            {summary.outcome}
-          </Text>
+          <View style={styles.headerRow}>
+            <View style={[styles.accentBar, { backgroundColor: accentColor }]} />
+            <Text style={[styles.outcomeTitle, { color: accentColor }]}>
+              {summary.outcome}
+            </Text>
+          </View>
           <Text style={styles.reasonSubtitle}>
             {formatReason(summary.reason)}
           </Text>
@@ -62,7 +65,7 @@ export const PostMatchOverlay: React.FC<PostMatchOverlayProps> = ({
           <View style={styles.statsRow}>
             <View style={styles.statCell}>
               <Text style={styles.statValue}>{summary.localStats.kills}</Text>
-              <Text style={styles.statLabel}>ELIMINATIONS</Text>
+              <Text style={styles.statLabel}>ELIMS</Text>
             </View>
             <View style={styles.statCell}>
               <Text style={styles.statValue}>{summary.localStats.deaths}</Text>
@@ -73,6 +76,12 @@ export const PostMatchOverlay: React.FC<PostMatchOverlayProps> = ({
                 {summary.localStats.accuracyPct}%
               </Text>
               <Text style={styles.statLabel}>ACCURACY</Text>
+            </View>
+            <View style={styles.statCell}>
+              <Text style={styles.statValue}>
+                {summary.localStats.headshots}
+              </Text>
+              <Text style={styles.statLabel}>HEADSHOTS</Text>
             </View>
             <View style={styles.statCell}>
               <Text style={styles.statValue}>
@@ -118,33 +127,43 @@ export const PostMatchOverlay: React.FC<PostMatchOverlayProps> = ({
 const styles = StyleSheet.create({
   backdrop: {
     flex: 1,
-    backgroundColor: "rgba(5, 5, 5, 0.82)",
+    backgroundColor: "rgba(11, 16, 22, 0.86)",
     alignItems: "center",
     justifyContent: "center",
     padding: 24,
   },
   card: {
-    width: 440,
+    width: 480,
     padding: 22,
-    borderRadius: 16,
+    borderRadius: 8,
     backgroundColor: TACTICAL_COLORS.glassBgStrong,
     borderWidth: 1.5,
+  },
+  headerRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 10,
+  },
+  accentBar: {
+    width: 6,
+    height: 28,
+    transform: [{ skewX: "-14deg" }],
   },
   outcomeTitle: {
     fontFamily: MONO_FONT,
     fontSize: 30,
     fontWeight: "900",
     letterSpacing: 4,
-    textAlign: "center",
   },
   reasonSubtitle: {
     fontFamily: MONO_FONT,
-    fontSize: 11,
+    fontSize: 10,
     color: TACTICAL_COLORS.textMuted,
     letterSpacing: 1.6,
     textAlign: "center",
     marginTop: 4,
-    marginBottom: 18,
+    marginBottom: 16,
   },
   statsRow: {
     flexDirection: "row",
@@ -161,13 +180,13 @@ const styles = StyleSheet.create({
   },
   statValue: {
     fontFamily: MONO_FONT,
-    fontSize: 20,
+    fontSize: 19,
     fontWeight: "800",
     color: TACTICAL_COLORS.textPrimary,
   },
   statLabel: {
     fontFamily: MONO_FONT,
-    fontSize: 9,
+    fontSize: 8,
     color: TACTICAL_COLORS.textMuted,
     letterSpacing: 0.9,
     marginTop: 3,
@@ -179,24 +198,24 @@ const styles = StyleSheet.create({
   rematchBtn: {
     flex: 1,
     paddingVertical: 13,
-    borderRadius: 10,
-    backgroundColor: TACTICAL_COLORS.white,
+    borderRadius: 5,
+    backgroundColor: TACTICAL_COLORS.teal,
     alignItems: "center",
   },
   rematchBtnWaiting: {
-    backgroundColor: "rgba(255, 255, 255, 0.22)",
+    backgroundColor: "rgba(45, 212, 191, 0.28)",
   },
   rematchText: {
     fontFamily: MONO_FONT,
     fontSize: 12,
-    fontWeight: "800",
-    color: "#050505",
+    fontWeight: "900",
+    color: "#0B1016",
     letterSpacing: 1.4,
   },
   exitBtn: {
     paddingHorizontal: 22,
     paddingVertical: 13,
-    borderRadius: 10,
+    borderRadius: 5,
     borderWidth: 1,
     borderColor: TACTICAL_COLORS.glassBorder,
     alignItems: "center",
@@ -212,3 +231,4 @@ const styles = StyleSheet.create({
     transform: [{ scale: 0.96 }],
   },
 });
+

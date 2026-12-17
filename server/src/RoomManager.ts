@@ -5,14 +5,31 @@ import type {
   MatchEndReason,
   PlayerHpSnapshot,
   PlayerMatchStats,
+  RangeBand,
   ServerToClientMessage,
+  UtilityType,
 } from "./types";
 
 const DEFAULT_MAX_HP = 250;
 const DEFAULT_DURATION_SEC = 180;
 const MIN_FIRE_INTERVAL_MS = 55;
 const MAX_ALLOWED_DAMAGE = 300;
+const SHIELD_ABSORPTION_RATE = 0.66;
+const REGEN_DELAY_MS = 4500;
+const REGEN_HP_PER_SEC = 12;
 const ROOM_CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+const UTILITY_COOLDOWN_MS: Record<UtilityType, number> = {
+  flashbang: 14000,
+  smoke: 16000,
+  frag: 18000,
+};
+
+const UTILITY_DURATION_MS: Record<UtilityType, number> = {
+  flashbang: 2200,
+  smoke: 7000,
+  frag: 900,
+};
 
 type RoomPhase = "lobby" | "active" | "ended";
 
@@ -22,12 +39,17 @@ interface PlayerSession {
   isHost: boolean;
   hp: number;
   maxHp: number;
+  shieldHp: number;
+  maxShieldHp: number;
   kills: number;
   deaths: number;
+  headshots: number;
   shotsFired: number;
   shotsHit: number;
   totalDamage: number;
   lastHitClaimAtMs: number;
+  lastDamagedAtMs: number;
+  utilityReadyAtMs: Record<UtilityType, number>;
 }
 
 interface RoomState {
@@ -41,9 +63,19 @@ interface RoomState {
   timerHandle: ReturnType<typeof setInterval> | null;
 }
 
+function clampShieldHp(requested?: number): number {
+  if (typeof requested !== "number" || !Number.isFinite(requested)) {
+    return 0;
+  }
+  return Math.max(0, Math.min(100, Math.round(requested)));
+}
+
 export class RoomManager {
   private rooms = new Map<string, RoomState>();
-  private socketToPlayer = new Map<WebSocket, { roomCode: string; playerId: string }>();
+  private socketToPlayer = new Map<
+    WebSocket,
+    { roomCode: string; playerId: string }
+  >();
   private nextPlayerSeq = 1;
 
   public handleMessage(socket: WebSocket, raw: string): void {
@@ -64,10 +96,13 @@ export class RoomManager {
         this.send(socket, { type: "PONG", timestamp: msg.timestamp });
         return;
       case "CREATE_ROOM":
-        this.createRoom(socket, msg.hp, msg.durationSec);
+        this.createRoom(socket, msg.hp, msg.durationSec, msg.shieldHp);
         return;
       case "JOIN_ROOM":
-        this.joinRoom(socket, msg.code);
+        this.joinRoom(socket, msg.code, msg.shieldHp);
+        return;
+      case "SET_SHIELD":
+        this.setPlayerShield(socket, msg.shieldHp);
         return;
       case "START_MATCH":
         this.startMatch(socket);
@@ -76,8 +111,18 @@ export class RoomManager {
         this.recordShotFired(socket);
         return;
       case "HIT_CLAIM":
-        this.handleHitClaim(socket, msg.damage, msg.zone, msg.timestamp);
+        this.handleHitClaim(socket, {
+          weaponId: msg.weaponId,
+          rawDamage: msg.damage,
+          zone: msg.zone,
+          rangeBand: msg.rangeBand,
+          timestamp: msg.timestamp,
+        });
         return;
+      case "USE_UTILITY":
+        this.handleUseUtility(socket, msg.utilityType, msg.timestamp);
+        return;
+      case "REMATCH":
       case "REMATCH_REQUEST":
         this.handleRematchRequest(socket);
         return;
@@ -133,7 +178,12 @@ export class RoomManager {
     });
   }
 
-  private createRoom(socket: WebSocket, requestedHp?: number, requestedDurationSec?: number): void {
+  private createRoom(
+    socket: WebSocket,
+    requestedHp?: number,
+    requestedDurationSec?: number,
+    requestedShieldHp?: number
+  ): void {
     this.handleDisconnect(socket);
 
     const maxHp =
@@ -148,22 +198,17 @@ export class RoomManager {
         ? Math.round(requestedDurationSec)
         : DEFAULT_DURATION_SEC;
 
+    const shieldHp = clampShieldHp(requestedShieldHp);
     const code = this.generateRoomCode();
     const playerId = `p${this.nextPlayerSeq++}`;
 
-    const host: PlayerSession = {
-      id: playerId,
+    const host = this.createPlayerSession(
+      playerId,
       socket,
-      isHost: true,
-      hp: maxHp,
+      true,
       maxHp,
-      kills: 0,
-      deaths: 0,
-      shotsFired: 0,
-      shotsHit: 0,
-      totalDamage: 0,
-      lastHitClaimAtMs: 0,
-    };
+      shieldHp
+    );
 
     const room: RoomState = {
       code,
@@ -188,7 +233,11 @@ export class RoomManager {
     });
   }
 
-  private joinRoom(socket: WebSocket, rawCode: string): void {
+  private joinRoom(
+    socket: WebSocket,
+    rawCode: string,
+    requestedShieldHp?: number
+  ): void {
     this.handleDisconnect(socket);
 
     const code = rawCode.trim().toUpperCase();
@@ -221,19 +270,14 @@ export class RoomManager {
     }
 
     const playerId = `p${this.nextPlayerSeq++}`;
-    const guest: PlayerSession = {
-      id: playerId,
+    const shieldHp = clampShieldHp(requestedShieldHp);
+    const guest = this.createPlayerSession(
+      playerId,
       socket,
-      isHost: false,
-      hp: room.maxHp,
-      maxHp: room.maxHp,
-      kills: 0,
-      deaths: 0,
-      shotsFired: 0,
-      shotsHit: 0,
-      totalDamage: 0,
-      lastHitClaimAtMs: 0,
-    };
+      false,
+      room.maxHp,
+      shieldHp
+    );
 
     room.players.set(playerId, guest);
     this.socketToPlayer.set(socket, { roomCode: code, playerId });
@@ -257,6 +301,52 @@ export class RoomManager {
         });
       }
     }
+  }
+
+  private setPlayerShield(socket: WebSocket, requestedShieldHp: number): void {
+    const context = this.getPlayerAndRoom(socket);
+    if (!context) {
+      return;
+    }
+    const { room, player } = context;
+    const nextShield = clampShieldHp(requestedShieldHp);
+    player.maxShieldHp = nextShield;
+    player.shieldHp = nextShield;
+
+    if (room.phase === "active") {
+      this.broadcast(room, {
+        type: "HP_SYNC",
+        players: this.buildHpMap(room),
+        remainingSec: room.remainingSec,
+      });
+    }
+  }
+
+  private createPlayerSession(
+    id: string,
+    socket: WebSocket,
+    isHost: boolean,
+    maxHp: number,
+    shieldHp: number
+  ): PlayerSession {
+    return {
+      id,
+      socket,
+      isHost,
+      hp: maxHp,
+      maxHp,
+      shieldHp,
+      maxShieldHp: shieldHp,
+      kills: 0,
+      deaths: 0,
+      headshots: 0,
+      shotsFired: 0,
+      shotsHit: 0,
+      totalDamage: 0,
+      lastHitClaimAtMs: 0,
+      lastDamagedAtMs: 0,
+      utilityReadyAtMs: { flashbang: 0, smoke: 0, frag: 0 },
+    };
   }
 
   private startMatch(socket: WebSocket): void {
@@ -296,10 +386,14 @@ export class RoomManager {
     for (const p of room.players.values()) {
       p.hp = room.maxHp;
       p.maxHp = room.maxHp;
+      p.shieldHp = p.maxShieldHp;
+      p.headshots = 0;
       p.shotsFired = 0;
       p.shotsHit = 0;
       p.totalDamage = 0;
       p.lastHitClaimAtMs = 0;
+      p.lastDamagedAtMs = 0;
+      p.utilityReadyAtMs = { flashbang: 0, smoke: 0, frag: 0 };
     }
 
     this.broadcast(room, {
@@ -316,7 +410,21 @@ export class RoomManager {
         this.clearRoomTimer(room);
         return;
       }
+
+      const nowMs = Date.now();
       room.remainingSec = Math.max(0, room.remainingSec - 1);
+
+      // Out-of-combat HP auto-regeneration after 4.5s without taking damage
+      for (const p of room.players.values()) {
+        if (
+          p.hp > 0 &&
+          p.hp < p.maxHp &&
+          p.lastDamagedAtMs > 0 &&
+          nowMs - p.lastDamagedAtMs >= REGEN_DELAY_MS
+        ) {
+          p.hp = Math.min(p.maxHp, p.hp + REGEN_HP_PER_SEC);
+        }
+      }
 
       this.broadcast(room, {
         type: "HP_SYNC",
@@ -328,11 +436,13 @@ export class RoomManager {
         const players = Array.from(room.players.values());
         let winnerId: string | null = null;
         if (players.length === 2) {
-          if (players[0].hp > players[1].hp) {
+          const p0Effective = players[0].hp + players[0].shieldHp;
+          const p1Effective = players[1].hp + players[1].shieldHp;
+          if (p0Effective > p1Effective) {
             winnerId = players[0].id;
             players[0].kills += 1;
             players[1].deaths += 1;
-          } else if (players[1].hp > players[0].hp) {
+          } else if (p1Effective > p0Effective) {
             winnerId = players[1].id;
             players[1].kills += 1;
             players[0].deaths += 1;
@@ -357,9 +467,13 @@ export class RoomManager {
 
   private handleHitClaim(
     socket: WebSocket,
-    rawDamage: number,
-    zone: HitZone,
-    timestamp: number
+    payload: {
+      weaponId?: string;
+      rawDamage: number;
+      zone: HitZone;
+      rangeBand?: RangeBand;
+      timestamp: number;
+    }
   ): void {
     const context = this.getPlayerAndRoom(socket);
     if (!context) {
@@ -388,26 +502,47 @@ export class RoomManager {
 
     const clampedDamage = Math.max(
       1,
-      Math.min(MAX_ALLOWED_DAMAGE, Math.round(rawDamage))
+      Math.min(MAX_ALLOWED_DAMAGE, Math.round(payload.rawDamage))
     );
+
+    // Authoritative 66% shield / 34% HP split
+    const shieldAbsorbed =
+      victim.shieldHp > 0
+        ? Math.min(
+            victim.shieldHp,
+            Math.round(clampedDamage * SHIELD_ABSORPTION_RATE)
+          )
+        : 0;
+    const hpDamage = Math.max(0, clampedDamage - shieldAbsorbed);
 
     attacker.lastHitClaimAtMs = nowMs;
     attacker.shotsHit += 1;
+    if (payload.zone === "HEADSHOT") {
+      attacker.headshots += 1;
+    }
     if (attacker.shotsFired < attacker.shotsHit) {
       attacker.shotsFired = attacker.shotsHit;
     }
     attacker.totalDamage += clampedDamage;
 
-    victim.hp = Math.max(0, victim.hp - clampedDamage);
+    victim.shieldHp = Math.max(0, victim.shieldHp - shieldAbsorbed);
+    victim.hp = Math.max(0, victim.hp - hpDamage);
+    victim.lastDamagedAtMs = nowMs;
 
     this.send(victim.socket, {
       type: "DAMAGE_TAKEN",
+      weaponId: payload.weaponId,
       damage: clampedDamage,
-      zone,
+      hpDamage,
+      shieldAbsorbed,
+      zone: payload.zone,
+      rangeBand: payload.rangeBand,
       attackerId: attacker.id,
       hp: victim.hp,
       maxHp: victim.maxHp,
-      timestamp: timestamp || nowMs,
+      shieldHp: victim.shieldHp,
+      maxShieldHp: victim.maxShieldHp,
+      timestamp: payload.timestamp || nowMs,
     });
 
     this.broadcast(room, {
@@ -421,6 +556,38 @@ export class RoomManager {
       victim.deaths += 1;
       this.endMatch(room, "elimination", attacker.id);
     }
+  }
+
+  private handleUseUtility(
+    socket: WebSocket,
+    utilityType: UtilityType,
+    timestamp?: number
+  ): void {
+    const context = this.getPlayerAndRoom(socket);
+    if (!context) {
+      return;
+    }
+    const { room, player } = context;
+    if (room.phase !== "active" || player.hp <= 0) {
+      return;
+    }
+
+    const nowMs = Date.now();
+    const readyAt = player.utilityReadyAtMs[utilityType] ?? 0;
+    if (nowMs < readyAt) {
+      return;
+    }
+
+    player.utilityReadyAtMs[utilityType] =
+      nowMs + UTILITY_COOLDOWN_MS[utilityType];
+
+    this.broadcast(room, {
+      type: "UTILITY_EFFECT",
+      utilityType,
+      sourcePlayerId: player.id,
+      durationMs: UTILITY_DURATION_MS[utilityType],
+      timestamp: timestamp || nowMs,
+    });
   }
 
   private handleRematchRequest(socket: WebSocket): void {
@@ -461,6 +628,7 @@ export class RoomManager {
       stats[p.id] = {
         kills: p.kills,
         deaths: p.deaths,
+        headshots: p.headshots,
         shotsFired: p.shotsFired,
         shotsHit: p.shotsHit,
         accuracyPct,
@@ -480,7 +648,12 @@ export class RoomManager {
   private buildHpMap(room: RoomState): Record<string, PlayerHpSnapshot> {
     const map: Record<string, PlayerHpSnapshot> = {};
     for (const p of room.players.values()) {
-      map[p.id] = { hp: p.hp, maxHp: p.maxHp };
+      map[p.id] = {
+        hp: p.hp,
+        maxHp: p.maxHp,
+        shieldHp: p.shieldHp,
+        maxShieldHp: p.maxShieldHp,
+      };
     }
     return map;
   }

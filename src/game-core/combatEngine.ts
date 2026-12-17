@@ -1,4 +1,9 @@
 import {
+  DronePerkId,
+  EYE_CRIT_BASE_MULTIPLIER,
+  EYE_CRIT_OVERCHARGE_MULTIPLIER,
+} from "./droneWaves";
+import {
   DEFAULT_PRIMARY_WEAPON_ID,
   DEFAULT_SIDEARM_WEAPON_ID,
   evaluateZoneDamage,
@@ -16,6 +21,9 @@ export const DEFAULT_MAX_HP = 250;
 export const SHIELD_DAMAGE_ABSORPTION = 0.66;
 export const MAX_RECOIL_Y = 96;
 export const MAX_RECOIL_X = 54;
+export const MOVEMENT_DEADZONE_MPS = 0.12;
+export const MAX_MOVEMENT_BLOOM_PX = 120;
+export const ADS_MOVE_BLOOM_SCALE = 0.6;
 
 export type LoadoutSlot = "primary" | "sidearm";
 
@@ -55,6 +63,10 @@ export interface CombatState {
   readonly reloadStartedAtMs: number | null;
   readonly reloadEndsAtMs: number | null;
   readonly lastFiredAtMs: number | null;
+  readonly rpmMultiplier: number;
+  readonly eyeCritMultiplier: number;
+  readonly shooterSpeedMps: number;
+  readonly movementBloom: number;
   readonly recoil: RecoilState;
   readonly telemetry: CombatTelemetry;
 }
@@ -62,6 +74,7 @@ export interface CombatState {
 export type FireAttemptResult =
   | {
       readonly fired: true;
+      readonly spreadOffset: { readonly x: number; readonly y: number };
       readonly state: CombatState;
     }
   | {
@@ -118,6 +131,10 @@ export function createCombatState(
     reloadStartedAtMs: null,
     reloadEndsAtMs: null,
     lastFiredAtMs: null,
+    rpmMultiplier: 1,
+    eyeCritMultiplier: EYE_CRIT_BASE_MULTIPLIER,
+    shooterSpeedMps: 0,
+    movementBloom: 0,
     recoil: { offsetX: 0, offsetY: 0, bloom: 0 },
     telemetry: {
       shotsFired: 0,
@@ -160,6 +177,62 @@ export function isAmmoLowOrEmpty(state: CombatState): boolean {
   return state.magAmmo <= lowMagThreshold || state.reserveAmmo === 0;
 }
 
+export function computeMovementBloom(
+  shooterSpeedMps: number,
+  weapon: WeaponSpec,
+  isAiming: boolean
+): number {
+  const effectiveSpeed = Math.max(0, shooterSpeedMps - MOVEMENT_DEADZONE_MPS);
+  if (effectiveSpeed <= 0) {
+    return 0;
+  }
+  const adsScale = isAiming ? ADS_MOVE_BLOOM_SCALE : 1;
+  return Math.min(
+    MAX_MOVEMENT_BLOOM_PX,
+    effectiveSpeed * weapon.moveBloomMultiplier * adsScale
+  );
+}
+
+export function sampleShotSpreadOffset(
+  movementBloomPx: number,
+  shotCounter: number
+): { readonly x: number; readonly y: number } {
+  if (movementBloomPx <= 0.5) {
+    return { x: 0, y: 0 };
+  }
+  const hashA = ((shotCounter * 0.61803398875 + 0.13) % 1 + 1) % 1;
+  const hashB = ((shotCounter * 0.75487766625 + 0.37) % 1 + 1) % 1;
+  const radius = Math.sqrt(0.2 + 0.8 * hashA) * movementBloomPx;
+  const angle = hashB * Math.PI * 2;
+  return {
+    x: Math.cos(angle) * radius,
+    y: Math.sin(angle) * radius,
+  };
+}
+
+export function updateShooterSpeed(
+  state: CombatState,
+  shooterSpeedMps: number
+): CombatState {
+  const clampedSpeed = Math.max(0, Math.min(8, shooterSpeedMps));
+  const nextBloom = computeMovementBloom(
+    clampedSpeed,
+    state.weapon,
+    state.isAiming
+  );
+  if (
+    Math.abs(clampedSpeed - state.shooterSpeedMps) < 0.02 &&
+    Math.abs(nextBloom - state.movementBloom) < 0.3
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    shooterSpeedMps: clampedSpeed,
+    movementBloom: nextBloom,
+  };
+}
+
 export function setAiming(state: CombatState, aiming: boolean): CombatState {
   if (state.isAiming === aiming) {
     return state;
@@ -167,6 +240,11 @@ export function setAiming(state: CombatState, aiming: boolean): CombatState {
   return {
     ...state,
     isAiming: aiming,
+    movementBloom: computeMovementBloom(
+      state.shooterSpeedMps,
+      state.weapon,
+      aiming
+    ),
   };
 }
 
@@ -201,6 +279,9 @@ export function equipWeapon(
     reloadStartedAtMs: null,
     reloadEndsAtMs: null,
     lastFiredAtMs: null,
+    rpmMultiplier: 1,
+    eyeCritMultiplier: EYE_CRIT_BASE_MULTIPLIER,
+    movementBloom: computeMovementBloom(state.shooterSpeedMps, spec, false),
     recoil: { offsetX: 0, offsetY: 0, bloom: 0 },
   };
 }
@@ -226,6 +307,11 @@ export function switchLoadoutSlot(
     isReloading: false,
     reloadStartedAtMs: null,
     reloadEndsAtMs: null,
+    movementBloom: computeMovementBloom(
+      state.shooterSpeedMps,
+      nextWeapon,
+      false
+    ),
     recoil: { offsetX: 0, offsetY: 0, bloom: 0 },
   };
 }
@@ -411,13 +497,18 @@ export function tryFireWeapon(
   }
 
   if (!options?.ignoreCooldown) {
-    const intervalMs = getFireIntervalMs(state.weapon);
+    const intervalMs =
+      getFireIntervalMs(state.weapon) / Math.max(1, state.rpmMultiplier);
     if (state.lastFiredAtMs !== null && nowMs - state.lastFiredAtMs < intervalMs) {
       return { fired: false, reason: "cooldown", state };
     }
   }
 
   const nextShotsFired = state.telemetry.shotsFired + 1;
+  const spreadOffset = sampleShotSpreadOffset(
+    state.movementBloom,
+    nextShotsFired
+  );
   const ammoUpdated = withActiveSlotAmmo(
     state,
     state.magAmmo - 1,
@@ -426,6 +517,7 @@ export function tryFireWeapon(
 
   return {
     fired: true,
+    spreadOffset,
     state: {
       ...ammoUpdated,
       lastFiredAtMs: nowMs,
@@ -508,16 +600,56 @@ export function applyIncomingDamage(
 export function syncAuthoritativeHp(
   state: CombatState,
   hp: number,
-  maxHp?: number
+  maxHp?: number,
+  shieldHp?: number,
+  maxShieldHp?: number
 ): CombatState {
   const nextMaxHp = maxHp ?? state.maxHp;
   const clampedHp = Math.max(0, Math.min(nextMaxHp, hp));
-  if (state.hp === clampedHp && state.maxHp === nextMaxHp) {
+  const nextMaxShield = maxShieldHp ?? state.maxShieldHp;
+  const clampedShield =
+    shieldHp !== undefined
+      ? Math.max(0, Math.min(Math.max(nextMaxShield, shieldHp), shieldHp))
+      : state.shieldHp;
+
+  if (
+    state.hp === clampedHp &&
+    state.maxHp === nextMaxHp &&
+    state.shieldHp === clampedShield &&
+    state.maxShieldHp === nextMaxShield
+  ) {
     return state;
   }
   return {
     ...state,
     hp: clampedHp,
     maxHp: nextMaxHp,
+    shieldHp: clampedShield,
+    maxShieldHp: nextMaxShield,
   };
+}
+
+export function applyDronePerk(
+  state: CombatState,
+  perkId: DronePerkId
+): CombatState {
+  switch (perkId) {
+    case "optic_overcharge":
+      return {
+        ...state,
+        eyeCritMultiplier: EYE_CRIT_OVERCHARGE_MULTIPLIER,
+      };
+    case "rapid_chamber":
+      return {
+        ...state,
+        rpmMultiplier: Number((state.rpmMultiplier * 1.2).toFixed(3)),
+      };
+    case "aegis_pulse":
+      return {
+        ...state,
+        shieldId: "heavyShield",
+        shieldHp: Math.max(state.shieldHp, 100),
+        maxShieldHp: Math.max(state.maxShieldHp, 100),
+      };
+  }
 }

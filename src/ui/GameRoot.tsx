@@ -1,10 +1,19 @@
 import React, { useCallback, useEffect, useState } from "react";
 import { DEFAULT_MAX_HP } from "../game-core/combatEngine";
 import {
+  DEFAULT_PRIMARY_WEAPON_ID,
+  DEFAULT_SIDEARM_WEAPON_ID,
+  ShieldId,
+  SHIELDS,
+  WeaponId,
+  WEAPONS,
+} from "../game-core/weapons";
+import {
   ConnectionStatus,
   InboundMessage,
   MultiplayerClient,
 } from "../net/MultiplayerClient";
+import { ArmoryMenu } from "./ArmoryMenu";
 import { CombatMode, CombatScreen } from "./CombatScreen";
 import { LobbyMode, LobbyScreen } from "./LobbyScreen";
 
@@ -14,6 +23,18 @@ export const GameRoot: React.FC = () => {
   const [connectionStatus, setConnectionStatus] = useState<ConnectionStatus>(
     () => client.getStatus()
   );
+  const [pingMs, setPingMs] = useState<number | null>(() =>
+    client.getPingMs()
+  );
+
+  const [primaryWeaponId, setPrimaryWeaponId] = useState<WeaponId>(
+    DEFAULT_PRIMARY_WEAPON_ID
+  );
+  const [sidearmWeaponId, setSidearmWeaponId] = useState<WeaponId>(
+    DEFAULT_SIDEARM_WEAPON_ID
+  );
+  const [shieldId, setShieldId] = useState<ShieldId | null>("lightShield");
+  const [isArmoryOpen, setIsArmoryOpen] = useState(false);
 
   const [screen, setScreen] = useState<"lobby" | "combat">("lobby");
   const [combatMode, setCombatMode] = useState<CombatMode>("solo");
@@ -29,6 +50,7 @@ export const GameRoot: React.FC = () => {
 
   useEffect(() => {
     const unsubStatus = client.subscribeStatus(setConnectionStatus);
+    const unsubPing = client.subscribePing(setPingMs);
     const unsubMsg = client.subscribe((msg: InboundMessage) => {
       if (msg.type === "ROOM_CREATED") {
         setErrorMessage(null);
@@ -57,6 +79,7 @@ export const GameRoot: React.FC = () => {
 
       if (msg.type === "MATCH_START") {
         setErrorMessage(null);
+        setIsArmoryOpen(false);
         setMatchConfig({ maxHp: msg.maxHp, durationSec: msg.durationSec });
         setCombatMode("multiplayer");
         setScreen("combat");
@@ -70,10 +93,32 @@ export const GameRoot: React.FC = () => {
 
     return () => {
       unsubStatus();
+      unsubPing();
       unsubMsg();
       client.disconnect();
     };
   }, [client]);
+
+  const equippedShieldHp = shieldId ? SHIELDS[shieldId].shieldHp : 0;
+
+  const handleEquipWeapon = useCallback((weaponId: WeaponId) => {
+    if (WEAPONS[weaponId].category === "sidearm") {
+      setSidearmWeaponId(weaponId);
+    } else {
+      setPrimaryWeaponId(weaponId);
+    }
+  }, []);
+
+  const handleEquipShield = useCallback(
+    (nextShieldId: ShieldId | null) => {
+      setShieldId(nextShieldId);
+      const nextHp = nextShieldId ? SHIELDS[nextShieldId].shieldHp : 0;
+      if (connectionStatus === "connected") {
+        client.setShield(nextHp);
+      }
+    },
+    [client, connectionStatus]
+  );
 
   const handleChangeServerUrl = useCallback(
     (url: string) => {
@@ -94,6 +139,12 @@ export const GameRoot: React.FC = () => {
     setScreen("combat");
   }, []);
 
+  const handleSelectDroneWaves = useCallback(() => {
+    setErrorMessage(null);
+    setCombatMode("drone_waves");
+    setScreen("combat");
+  }, []);
+
   const handleSelectHost = useCallback(async () => {
     setErrorMessage(null);
     setLobbyMode("hosting");
@@ -101,14 +152,18 @@ export const GameRoot: React.FC = () => {
     setPlayersCount(0);
     try {
       await client.connect();
-      client.createRoom({ hp: DEFAULT_MAX_HP, durationSec: 180 });
+      client.createRoom({
+        hp: DEFAULT_MAX_HP,
+        shieldHp: equippedShieldHp,
+        durationSec: 180,
+      });
     } catch (err) {
       setLobbyMode("menu");
       setErrorMessage(
         err instanceof Error ? err.message : "Failed to connect to relay."
       );
     }
-  }, [client]);
+  }, [client, equippedShieldHp]);
 
   const handleSelectJoinTab = useCallback(() => {
     setErrorMessage(null);
@@ -121,14 +176,14 @@ export const GameRoot: React.FC = () => {
       setErrorMessage(null);
       try {
         await client.connect();
-        client.joinRoom(code);
+        client.joinRoom(code, equippedShieldHp);
       } catch (err) {
         setErrorMessage(
           err instanceof Error ? err.message : "Failed to connect to relay."
         );
       }
     },
-    [client]
+    [client, equippedShieldHp]
   );
 
   const handleStartHostedMatch = useCallback(() => {
@@ -166,26 +221,46 @@ export const GameRoot: React.FC = () => {
         localPlayerId={localPlayerId}
         initialMaxHp={matchConfig.maxHp}
         initialDurationSec={matchConfig.durationSec}
+        initialPrimaryWeaponId={primaryWeaponId}
+        initialSidearmWeaponId={sidearmWeaponId}
+        initialShieldId={shieldId}
         onExitToLobby={handleExitToLobby}
       />
     );
   }
 
   return (
-    <LobbyScreen
-      serverUrl={serverUrl}
-      connectionStatus={connectionStatus}
-      lobbyMode={lobbyMode}
-      roomCode={roomCode}
-      playersCount={playersCount}
-      errorMessage={errorMessage}
-      onChangeServerUrl={handleChangeServerUrl}
-      onSelectSolo={handleSelectSolo}
-      onSelectHost={handleSelectHost}
-      onSelectJoinTab={handleSelectJoinTab}
-      onSubmitJoinCode={handleSubmitJoinCode}
-      onStartHostedMatch={handleStartHostedMatch}
-      onCancelRoom={handleCancelRoom}
-    />
+    <>
+      <LobbyScreen
+        serverUrl={serverUrl}
+        connectionStatus={connectionStatus}
+        pingMs={pingMs}
+        lobbyMode={lobbyMode}
+        roomCode={roomCode}
+        playersCount={playersCount}
+        errorMessage={errorMessage}
+        primaryWeaponId={primaryWeaponId}
+        sidearmWeaponId={sidearmWeaponId}
+        shieldId={shieldId}
+        onOpenArmory={() => setIsArmoryOpen(true)}
+        onChangeServerUrl={handleChangeServerUrl}
+        onSelectSolo={handleSelectSolo}
+        onSelectDroneWaves={handleSelectDroneWaves}
+        onSelectHost={handleSelectHost}
+        onSelectJoinTab={handleSelectJoinTab}
+        onSubmitJoinCode={handleSubmitJoinCode}
+        onStartHostedMatch={handleStartHostedMatch}
+        onCancelRoom={handleCancelRoom}
+      />
+      <ArmoryMenu
+        visible={isArmoryOpen}
+        primaryWeaponId={primaryWeaponId}
+        sidearmWeaponId={sidearmWeaponId}
+        equippedShieldId={shieldId}
+        onEquipWeapon={handleEquipWeapon}
+        onEquipShield={handleEquipShield}
+        onDeploy={() => setIsArmoryOpen(false)}
+      />
+    </>
   );
 };

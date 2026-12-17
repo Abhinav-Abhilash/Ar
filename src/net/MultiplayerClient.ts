@@ -1,15 +1,20 @@
-import type { HitZone } from "../game-core/weapons";
+import type { HitZone, RangeBand, WeaponId } from "../game-core/weapons";
+
+export type UtilityType = "flashbang" | "smoke" | "frag";
 
 export type MatchEndReason = "elimination" | "timeout" | "forfeit";
 
 export interface PlayerHpSnapshot {
   readonly hp: number;
   readonly maxHp: number;
+  readonly shieldHp: number;
+  readonly maxShieldHp: number;
 }
 
 export interface PlayerMatchStats {
   readonly kills: number;
   readonly deaths: number;
+  readonly headshots: number;
   readonly shotsFired: number;
   readonly shotsHit: number;
   readonly accuracyPct: number;
@@ -27,11 +32,17 @@ export type OutboundMessage =
   | {
       readonly type: "CREATE_ROOM";
       readonly hp?: number;
+      readonly shieldHp?: number;
       readonly durationSec?: number;
     }
   | {
       readonly type: "JOIN_ROOM";
       readonly code: string;
+      readonly shieldHp?: number;
+    }
+  | {
+      readonly type: "SET_SHIELD";
+      readonly shieldHp: number;
     }
   | {
       readonly type: "START_MATCH";
@@ -42,12 +53,19 @@ export type OutboundMessage =
     }
   | {
       readonly type: "HIT_CLAIM";
+      readonly weaponId: WeaponId;
       readonly damage: number;
       readonly zone: HitZone;
+      readonly rangeBand: RangeBand;
       readonly timestamp: number;
     }
   | {
-      readonly type: "REMATCH_REQUEST";
+      readonly type: "USE_UTILITY";
+      readonly utilityType: UtilityType;
+      readonly timestamp: number;
+    }
+  | {
+      readonly type: "REMATCH";
     }
   | {
       readonly type: "LEAVE_ROOM";
@@ -94,17 +112,30 @@ export type InboundMessage =
     }
   | {
       readonly type: "DAMAGE_TAKEN";
+      readonly weaponId?: string;
       readonly damage: number;
+      readonly hpDamage: number;
+      readonly shieldAbsorbed: number;
       readonly zone: HitZone;
+      readonly rangeBand?: RangeBand;
       readonly attackerId: string;
       readonly hp: number;
       readonly maxHp: number;
+      readonly shieldHp: number;
+      readonly maxShieldHp: number;
       readonly timestamp: number;
     }
   | {
       readonly type: "HP_SYNC";
       readonly players: Record<string, PlayerHpSnapshot>;
       readonly remainingSec: number;
+    }
+  | {
+      readonly type: "UTILITY_EFFECT";
+      readonly utilityType: UtilityType;
+      readonly sourcePlayerId: string;
+      readonly durationMs: number;
+      readonly timestamp: number;
     }
   | {
       readonly type: "MATCH_END";
@@ -129,23 +160,33 @@ export type InboundMessage =
 
 export interface MultiplayerTransport {
   getStatus(): ConnectionStatus;
+  getPingMs(): number | null;
   getServerUrl(): string;
   setServerUrl(url: string): void;
   connect(): Promise<void>;
   disconnect(): void;
-  createRoom(options?: { hp?: number; durationSec?: number }): void;
-  joinRoom(code: string): void;
+  createRoom(options?: {
+    hp?: number;
+    shieldHp?: number;
+    durationSec?: number;
+  }): void;
+  joinRoom(code: string, shieldHp?: number): void;
+  setShield(shieldHp: number): void;
   startMatch(code?: string): void;
   sendShotFired(): void;
   sendHitClaim(payload: {
+    weaponId: WeaponId;
     damage: number;
     zone: HitZone;
+    rangeBand: RangeBand;
     timestamp: number;
   }): void;
+  sendUseUtility(utilityType: UtilityType): void;
   requestRematch(): void;
   leaveRoom(): void;
   subscribe(listener: (message: InboundMessage) => void): () => void;
   subscribeStatus(listener: (status: ConnectionStatus) => void): () => void;
+  subscribePing(listener: (pingMs: number | null) => void): () => void;
 }
 
 export const DEFAULT_MULTIPLAYER_URL =
@@ -153,14 +194,17 @@ export const DEFAULT_MULTIPLAYER_URL =
 
 const INITIAL_RECONNECT_MS = 1000;
 const MAX_RECONNECT_MS = 15000;
+const PING_INTERVAL_MS = 3000;
 
 export class MultiplayerClient implements MultiplayerTransport {
   private serverUrl: string;
   private socket: WebSocket | null = null;
   private status: ConnectionStatus = "disconnected";
+  private pingMs: number | null = null;
   private manualDisconnect = false;
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private pingTimer: ReturnType<typeof setInterval> | null = null;
   private pendingConnectResolvers: {
     resolve: () => void;
     reject: (err: Error) => void;
@@ -168,6 +212,7 @@ export class MultiplayerClient implements MultiplayerTransport {
 
   private messageListeners = new Set<(message: InboundMessage) => void>();
   private statusListeners = new Set<(status: ConnectionStatus) => void>();
+  private pingListeners = new Set<(pingMs: number | null) => void>();
 
   constructor(initialUrl: string = DEFAULT_MULTIPLAYER_URL) {
     this.serverUrl = initialUrl;
@@ -175,6 +220,10 @@ export class MultiplayerClient implements MultiplayerTransport {
 
   public getStatus(): ConnectionStatus {
     return this.status;
+  }
+
+  public getPingMs(): number | null {
+    return this.pingMs;
   }
 
   public getServerUrl(): string {
@@ -212,6 +261,7 @@ export class MultiplayerClient implements MultiplayerTransport {
   public disconnect(): void {
     this.manualDisconnect = true;
     this.clearReconnectTimer();
+    this.stopPingLoop();
     this.reconnectAttempts = 0;
 
     if (this.socket) {
@@ -224,21 +274,35 @@ export class MultiplayerClient implements MultiplayerTransport {
     }
 
     this.rejectPendingConnects(new Error("Disconnected by client"));
+    this.setPingMs(null);
     this.setStatus("disconnected");
   }
 
-  public createRoom(options?: { hp?: number; durationSec?: number }): void {
+  public createRoom(options?: {
+    hp?: number;
+    shieldHp?: number;
+    durationSec?: number;
+  }): void {
     this.send({
       type: "CREATE_ROOM",
       hp: options?.hp,
+      shieldHp: options?.shieldHp,
       durationSec: options?.durationSec,
     });
   }
 
-  public joinRoom(code: string): void {
+  public joinRoom(code: string, shieldHp?: number): void {
     this.send({
       type: "JOIN_ROOM",
       code: code.trim().toUpperCase(),
+      shieldHp,
+    });
+  }
+
+  public setShield(shieldHp: number): void {
+    this.send({
+      type: "SET_SHIELD",
+      shieldHp,
     });
   }
 
@@ -251,20 +315,32 @@ export class MultiplayerClient implements MultiplayerTransport {
   }
 
   public sendHitClaim(payload: {
+    weaponId: WeaponId;
     damage: number;
     zone: HitZone;
+    rangeBand: RangeBand;
     timestamp: number;
   }): void {
     this.send({
       type: "HIT_CLAIM",
+      weaponId: payload.weaponId,
       damage: payload.damage,
       zone: payload.zone,
+      rangeBand: payload.rangeBand,
       timestamp: payload.timestamp,
     });
   }
 
+  public sendUseUtility(utilityType: UtilityType): void {
+    this.send({
+      type: "USE_UTILITY",
+      utilityType,
+      timestamp: Date.now(),
+    });
+  }
+
   public requestRematch(): void {
-    this.send({ type: "REMATCH_REQUEST" });
+    this.send({ type: "REMATCH" });
   }
 
   public leaveRoom(): void {
@@ -284,6 +360,13 @@ export class MultiplayerClient implements MultiplayerTransport {
     this.statusListeners.add(listener);
     return () => {
       this.statusListeners.delete(listener);
+    };
+  }
+
+  public subscribePing(listener: (pingMs: number | null) => void): () => void {
+    this.pingListeners.add(listener);
+    return () => {
+      this.pingListeners.delete(listener);
     };
   }
 
@@ -309,6 +392,7 @@ export class MultiplayerClient implements MultiplayerTransport {
       }
       this.reconnectAttempts = 0;
       this.setStatus("connected");
+      this.startPingLoop();
       const resolvers = this.pendingConnectResolvers.splice(0);
       for (const { resolve } of resolvers) {
         resolve();
@@ -321,6 +405,10 @@ export class MultiplayerClient implements MultiplayerTransport {
       }
       try {
         const parsed = JSON.parse(event.data) as InboundMessage;
+        if (parsed.type === "PONG") {
+          const rtt = Math.max(1, Date.now() - parsed.timestamp);
+          this.setPingMs(rtt);
+        }
         for (const listener of this.messageListeners) {
           listener(parsed);
         }
@@ -342,6 +430,8 @@ export class MultiplayerClient implements MultiplayerTransport {
       if (this.socket === ws) {
         this.socket = null;
       }
+      this.stopPingLoop();
+      this.setPingMs(null);
       this.rejectPendingConnects(new Error("WebSocket connection closed"));
 
       if (this.manualDisconnect) {
@@ -350,6 +440,21 @@ export class MultiplayerClient implements MultiplayerTransport {
         this.scheduleReconnect();
       }
     };
+  }
+
+  private startPingLoop(): void {
+    this.stopPingLoop();
+    this.send({ type: "PING", timestamp: Date.now() });
+    this.pingTimer = setInterval(() => {
+      this.send({ type: "PING", timestamp: Date.now() });
+    }, PING_INTERVAL_MS);
+  }
+
+  private stopPingLoop(): void {
+    if (this.pingTimer !== null) {
+      clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
   }
 
   private scheduleReconnect(): void {
@@ -394,6 +499,16 @@ export class MultiplayerClient implements MultiplayerTransport {
     }
     this.status = next;
     for (const listener of this.statusListeners) {
+      listener(next);
+    }
+  }
+
+  private setPingMs(next: number | null): void {
+    if (this.pingMs === next) {
+      return;
+    }
+    this.pingMs = next;
+    for (const listener of this.pingListeners) {
       listener(next);
     }
   }

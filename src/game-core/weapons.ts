@@ -27,7 +27,11 @@ export type FireMode = "semi" | "burst" | "auto";
 
 export type RangeBand = "close" | "mid" | "long";
 
-export type HitZone = "HEADSHOT" | "BODY";
+export type HitZone = "HEADSHOT" | "BODY" | "LIMB" | "GRAZE";
+
+export const DEFAULT_LIMB_MULTIPLIER = 0.65;
+export const GRAZE_DAMAGE_MULTIPLIER = 0.6;
+export const BALLISTIC_GAMEPLAY_SCALE = 3.5;
 
 export type ScopeType =
   | "micro_dot"
@@ -67,6 +71,9 @@ export interface WeaponSpec {
   readonly adsRecoilMultiplier: number;
   readonly rangeMultipliers: RangeMultipliers;
   readonly hitConeRadius: number;
+  readonly bulletSpeedMps: number;
+  readonly moveBloomMultiplier: number;
+  readonly limbMultiplier: number;
   readonly scopeType: ScopeType;
   readonly scopeLabel: string;
   readonly optimalRangeLabel: string;
@@ -105,6 +112,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.65,
     rangeMultipliers: { close: 1.0, mid: 0.78, long: 0.55 },
     hitConeRadius: 8,
+    bulletSpeedMps: 330,
+    moveBloomMultiplier: 8.5,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "micro_dot",
     scopeLabel: "Micro Dot",
     optimalRangeLabel: "SHORT",
@@ -129,6 +139,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.62,
     rangeMultipliers: { close: 1.0, mid: 0.96, long: 0.88 },
     hitConeRadius: 4,
+    bulletSpeedMps: 450,
+    moveBloomMultiplier: 28,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "high_vis_irons",
     scopeLabel: "High-Vis Irons",
     optimalRangeLabel: "MID-LONG",
@@ -153,6 +166,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.52,
     rangeMultipliers: { close: 1.0, mid: 0.92, long: 0.74 },
     hitConeRadius: 5,
+    bulletSpeedMps: 310,
+    moveBloomMultiplier: 12,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "tritium_irons",
     scopeLabel: "Tritium Irons",
     optimalRangeLabel: "SHORT-MID",
@@ -177,6 +193,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.62,
     rangeMultipliers: { close: 1.0, mid: 0.76, long: 0.52 },
     hitConeRadius: 10,
+    bulletSpeedMps: 500,
+    moveBloomMultiplier: 7.5,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "open_reflex",
     scopeLabel: "Open Reflex",
     optimalRangeLabel: "SHORT",
@@ -201,6 +220,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.55,
     rangeMultipliers: { close: 1.0, mid: 0.92, long: 0.68 },
     hitConeRadius: 8,
+    bulletSpeedMps: 420,
+    moveBloomMultiplier: 9,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "square_holo",
     scopeLabel: "Square Holo",
     optimalRangeLabel: "SHORT-MID",
@@ -225,6 +247,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.72,
     rangeMultipliers: { close: 1.0, mid: 0.42, long: 0.15 },
     hitConeRadius: 56,
+    bulletSpeedMps: 380,
+    moveBloomMultiplier: 6,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "ghost_ring",
     scopeLabel: "Ghost Ring",
     optimalRangeLabel: "SHORT",
@@ -249,6 +274,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.68,
     rangeMultipliers: { close: 1.0, mid: 0.54, long: 0.2 },
     hitConeRadius: 40,
+    bulletSpeedMps: 360,
+    moveBloomMultiplier: 7,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "wide_reflex",
     scopeLabel: "Wide Reflex",
     optimalRangeLabel: "SHORT",
@@ -273,6 +301,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.54,
     rangeMultipliers: { close: 0.94, mid: 1.0, long: 0.95 },
     hitConeRadius: 5,
+    bulletSpeedMps: 800,
+    moveBloomMultiplier: 18,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "acog_2x",
     scopeLabel: "2x ACOG",
     optimalRangeLabel: "MID-LONG",
@@ -298,6 +329,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.58,
     rangeMultipliers: { close: 1.0, mid: 1.0, long: 0.88 },
     hitConeRadius: 6,
+    bulletSpeedMps: 820,
+    moveBloomMultiplier: 20,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "red_dot_holo",
     scopeLabel: "Red-Dot Holo",
     optimalRangeLabel: "SHORT-MID",
@@ -322,6 +356,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.62,
     rangeMultipliers: { close: 0.96, mid: 1.0, long: 1.0 },
     hitConeRadius: 5,
+    bulletSpeedMps: 715,
+    moveBloomMultiplier: 30,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "raised_red_dot",
     scopeLabel: "Raised Red-Dot",
     optimalRangeLabel: "MID-LONG",
@@ -346,6 +383,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.55,
     rangeMultipliers: { close: 0.88, mid: 1.0, long: 1.05 },
     hitConeRadius: 4,
+    bulletSpeedMps: 840,
+    moveBloomMultiplier: 44,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "scope_2_5x",
     scopeLabel: "2.5x Marksman",
     optimalRangeLabel: "LONG",
@@ -370,6 +410,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.5,
     rangeMultipliers: { close: 0.95, mid: 1.0, long: 1.08 },
     hitConeRadius: 3,
+    bulletSpeedMps: 900,
+    moveBloomMultiplier: 52,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "scope_4x",
     scopeLabel: "4x Ballistic",
     optimalRangeLabel: "LONG",
@@ -394,6 +437,9 @@ export const WEAPONS: Record<WeaponId, WeaponSpec> = {
     adsRecoilMultiplier: 0.64,
     rangeMultipliers: { close: 0.95, mid: 1.0, long: 0.84 },
     hitConeRadius: 9,
+    bulletSpeedMps: 780,
+    moveBloomMultiplier: 26,
+    limbMultiplier: DEFAULT_LIMB_MULTIPLIER,
     scopeType: "wide_holo",
     scopeLabel: "Wide Holo",
     optimalRangeLabel: "MID",
@@ -438,8 +484,14 @@ export function evaluateZoneDamage(
   zone: HitZone,
   rangeBand: RangeBand = "mid"
 ): number {
-  const baseDamage =
-    zone === "HEADSHOT" ? weapon.headshotDamage : weapon.bodyDamage;
+  let baseDamage = weapon.bodyDamage;
+  if (zone === "HEADSHOT") {
+    baseDamage = weapon.headshotDamage;
+  } else if (zone === "LIMB") {
+    baseDamage = weapon.bodyDamage * weapon.limbMultiplier;
+  } else if (zone === "GRAZE") {
+    baseDamage = weapon.bodyDamage * GRAZE_DAMAGE_MULTIPLIER;
+  }
   const multiplier = weapon.rangeMultipliers[rangeBand];
   return Math.max(1, Math.round(baseDamage * multiplier));
 }

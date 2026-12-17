@@ -6,8 +6,27 @@ import {
   ViroObjectDetector,
 } from "@reactvision/react-viro";
 import type { ViroDetectionEvent } from "@reactvision/react-viro";
-import CombatARScene, { CombatSceneAppProps } from "../ar-scene/CombatARScene";
+import CombatARScene, {
+  CombatSceneAppProps,
+  DepthCoverProbeFn,
+  SpawnTracerFn,
+} from "../ar-scene/CombatARScene";
+import type {
+  DroneWaveHudState,
+  DroneWavesBridge,
+  OffScreenDroneIndicator,
+} from "../ar-scene/DroneEntities";
 import {
+  disposeSoundManager,
+  initSoundSession,
+  playEquipSound,
+  playFireSound,
+  playReloadCompleteSound,
+  playReloadStartSound,
+  playSlideLockSound,
+} from "../audio/SoundManager";
+import {
+  applyDronePerk,
   applyIncomingDamage,
   CombatState,
   createCombatState,
@@ -26,12 +45,20 @@ import {
   tickCombatState,
   toggleAiming,
   tryFireWeapon,
+  updateShooterSpeed,
 } from "../game-core/combatEngine";
+import type { DroneArchetype, DronePerkSpec } from "../game-core/droneWaves";
 import {
   DEFAULT_PRIMARY_WEAPON_ID,
+  DEFAULT_SIDEARM_WEAPON_ID,
+  evaluateZoneDamage,
   getFireIntervalMs,
+  HitZone,
   isFullScreenScope,
+  RangeBand,
   ShieldId,
+  SHIELDS,
+  WEAPONS,
   WeaponId,
 } from "../game-core/weapons";
 import type {
@@ -40,16 +67,28 @@ import type {
   PlayerHpSnapshot,
   PlayerMatchStats,
 } from "../net/MultiplayerClient";
-import { evaluateHitCheck } from "../vision/hitCheck";
+import { PrecisionTier, resolveDeviceTier } from "../settings/deviceTier";
+import {
+  classifyRangeBandFromMeters,
+  evaluateHitCheck,
+  ScreenPoint,
+} from "../vision/hitCheck";
 import { PersonTracker, TrackedPerson } from "../vision/PersonTracker";
 import { ArmoryMenu } from "./ArmoryMenu";
 import {
+  DEFAULT_CROSSHAIR_COLOR,
+  DEFAULT_CROSSHAIR_ID,
+  type CrosshairId,
+} from "./crosshairs";
+import {
   CrosshairOverlay,
   DamagePopup,
+  DebugDepthReadout,
   HitMarkerState,
 } from "./CrosshairOverlay";
 import { DamageVignette } from "./DamageVignette";
-import { PostMatchOverlay, PostMatchSummary } from "./PostMatchOverlay";
+import { FlashbangOverlay } from "./FlashbangOverlay";
+import { MatchSummary, MatchSummaryModal } from "./MatchSummaryModal";
 import { ScopeOverlay } from "./ScopeOverlay";
 import { TacticalHud, TacticalStatusBadge } from "./TacticalHud";
 
@@ -58,8 +97,11 @@ const BURST_ROUND_INTERVAL_MS = 70;
 const POPUP_LIFETIME_MS = 680;
 const MAG_BANNER_DURATION_MS = 1600;
 const TARGET_PROMPT_DURATION_MS = 1400;
+const FLASH_COOLDOWN_MS = 14000;
+const SMOKE_COOLDOWN_MS = 16000;
+const SMOKE_DURATION_MS = 7000;
 
-export type CombatMode = "solo" | "multiplayer";
+export type CombatMode = "solo" | "multiplayer" | "drone_waves";
 
 export interface CombatScreenProps {
   readonly mode: CombatMode;
@@ -67,6 +109,9 @@ export interface CombatScreenProps {
   readonly localPlayerId?: string | null;
   readonly initialMaxHp?: number;
   readonly initialDurationSec?: number;
+  readonly initialPrimaryWeaponId?: WeaponId;
+  readonly initialSidearmWeaponId?: WeaponId;
+  readonly initialShieldId?: ShieldId | null;
   readonly onExitToLobby: () => void;
 }
 
@@ -76,13 +121,57 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
   localPlayerId = null,
   initialMaxHp = DEFAULT_MAX_HP,
   initialDurationSec = 180,
+  initialPrimaryWeaponId = DEFAULT_PRIMARY_WEAPON_ID,
+  initialSidearmWeaponId = DEFAULT_SIDEARM_WEAPON_ID,
+  initialShieldId = null,
   onExitToLobby,
 }) => {
   const { width, height } = useWindowDimensions();
   const isMultiplayer = mode === "multiplayer";
+  const isDroneWaves = mode === "drone_waves";
+
+  const [precisionTier, setPrecisionTier] = useState<PrecisionTier>("auto");
+  const [crosshairId, setCrosshairId] =
+    useState<CrosshairId>(DEFAULT_CROSSHAIR_ID);
+  const [crosshairColor, setCrosshairColor] = useState<string>(
+    DEFAULT_CROSSHAIR_COLOR
+  );
+  const [isDepthReady, setIsDepthReady] = useState(false);
+  const tierSettings = useMemo(
+    () => resolveDeviceTier(precisionTier, isDepthReady),
+    [precisionTier, isDepthReady]
+  );
+  const tierSettingsRef = useRef(tierSettings);
+  useEffect(() => {
+    tierSettingsRef.current = tierSettings;
+  }, [tierSettings]);
+
+  const depthProbeRef = useRef<DepthCoverProbeFn | null>(null);
+  const lastDepthMetersBySlotRef = useRef<Map<string, number>>(new Map());
+  const tracerSpawnerRef = useRef<SpawnTracerFn | null>(null);
+  const droneBridgeRef = useRef<DroneWavesBridge | null>(null);
+  const [droneWaveHud, setDroneWaveHud] = useState<DroneWaveHudState | null>(
+    isDroneWaves
+      ? { wave: 1, remaining: 3, total: 3, bossActive: false, phase: "combat" }
+      : null
+  );
+  const [droneKills, setDroneKills] = useState(0);
+  const [droneResetSeq, setDroneResetSeq] = useState(0);
+  const [offScreenIndicators, setOffScreenIndicators] = useState<
+    OffScreenDroneIndicator[]
+  >([]);
+  const [debugDepthReadout, setDebugDepthReadout] =
+    useState<DebugDepthReadout | null>(null);
+  const [tempBannerText, setTempBannerText] = useState<string | null>(null);
+  const tempBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [combat, setCombat] = useState<CombatState>(() =>
-    createCombatState(DEFAULT_PRIMARY_WEAPON_ID, initialMaxHp)
+    createCombatState(
+      initialPrimaryWeaponId,
+      initialMaxHp,
+      initialSidearmWeaponId,
+      initialShieldId
+    )
   );
   const combatRef = useRef<CombatState>(combat);
 
@@ -90,12 +179,30 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
   const [matchSeconds, setMatchSeconds] = useState(
     isMultiplayer ? initialDurationSec : 0
   );
+  const [pingMs, setPingMs] = useState<number | null>(() =>
+    client?.getPingMs() ?? null
+  );
   const [opponentHp, setOpponentHp] = useState<PlayerHpSnapshot | null>(
-    isMultiplayer ? { hp: initialMaxHp, maxHp: initialMaxHp } : null
+    isMultiplayer
+      ? {
+          hp: initialMaxHp,
+          maxHp: initialMaxHp,
+          shieldHp: 0,
+          maxShieldHp: 0,
+        }
+      : null
   );
   const [damagePulseId, setDamagePulseId] = useState(0);
+  const [flashPulseId, setFlashPulseId] = useState(0);
+  const [smokeActive, setSmokeActive] = useState(false);
+  const [smokeTriggerId, setSmokeTriggerId] = useState(0);
 
-  const [postMatch, setPostMatch] = useState<PostMatchSummary | null>(null);
+  const [flashCooldownMsLeft, setFlashCooldownMsLeft] = useState(0);
+  const [smokeCooldownMsLeft, setSmokeCooldownMsLeft] = useState(0);
+  const flashReadyAtMsRef = useRef(0);
+  const smokeReadyAtMsRef = useRef(0);
+
+  const [matchSummary, setMatchSummary] = useState<MatchSummary | null>(null);
   const [rematchRequested, setRematchRequested] = useState(false);
   const [rematchReadyCount, setRematchReadyCount] = useState(0);
   const [rematchTotalPlayers, setRematchTotalPlayers] = useState(2);
@@ -123,6 +230,7 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
   const burstTimersRef = useRef<ReturnType<typeof setTimeout>[]>([]);
   const magTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const keepTargetTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const smokeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const nextIdRef = useRef(1);
   const burstRef = useRef<{
     slotId: string | null;
@@ -189,18 +297,171 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
     }, TARGET_PROMPT_DURATION_MS);
   }, []);
 
-  useEffect(
-    () => () => {
+  const activateSmokeCloud = useCallback((durationMs: number) => {
+    if (smokeTimerRef.current !== null) {
+      clearTimeout(smokeTimerRef.current);
+    }
+    setSmokeTriggerId((id) => id + 1);
+    setSmokeActive(true);
+    smokeTimerRef.current = setTimeout(() => {
+      smokeTimerRef.current = null;
+      setSmokeActive(false);
+    }, durationMs);
+  }, []);
+
+  useEffect(() => {
+    void initSoundSession();
+    return () => {
       stopAutoFire();
+      disposeSoundManager();
       if (magTimerRef.current !== null) {
         clearTimeout(magTimerRef.current);
       }
       if (keepTargetTimerRef.current !== null) {
         clearTimeout(keepTargetTimerRef.current);
       }
+      if (smokeTimerRef.current !== null) {
+        clearTimeout(smokeTimerRef.current);
+      }
+      if (tempBannerTimerRef.current !== null) {
+        clearTimeout(tempBannerTimerRef.current);
+      }
+    };
+  }, [stopAutoFire]);
+
+  const triggerTempBanner = useCallback((text: string, durationMs = 1500) => {
+    if (tempBannerTimerRef.current !== null) {
+      clearTimeout(tempBannerTimerRef.current);
+    }
+    setTempBannerText(text);
+    tempBannerTimerRef.current = setTimeout(() => {
+      tempBannerTimerRef.current = null;
+      setTempBannerText(null);
+    }, durationMs);
+  }, []);
+
+  const handleDepthReady = useCallback(() => {
+    setIsDepthReady(true);
+  }, []);
+
+  const handleDepthProbeReady = useCallback((probe: DepthCoverProbeFn | null) => {
+    depthProbeRef.current = probe;
+  }, []);
+
+  const handleTracerSpawnerReady = useCallback(
+    (spawner: SpawnTracerFn | null) => {
+      tracerSpawnerRef.current = spawner;
     },
-    [stopAutoFire]
+    []
   );
+
+  const handleShooterSpeedChange = useCallback((speedMps: number) => {
+    setCombat((prev) => {
+      const next = updateShooterSpeed(prev, speedMps);
+      combatRef.current = next;
+      return next;
+    });
+  }, []);
+
+  const handleDroneBridgeReady = useCallback(
+    (bridge: DroneWavesBridge | null) => {
+      droneBridgeRef.current = bridge;
+    },
+    []
+  );
+
+  const handleDroneHitOrKilled = useCallback(
+    (destroyed: boolean, _waveCleared: boolean, _archetype: DroneArchetype) => {
+      if (destroyed) {
+        setDroneKills((k) => k + 1);
+      }
+    },
+    []
+  );
+
+  const handleDroneMagDropShot = useCallback(() => {
+    const result = grantMagazine(combatRef.current);
+    if (result.granted) {
+      combatRef.current = result.state;
+      setCombat(result.state);
+      triggerMagBanner();
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Success
+      ).catch(() => {});
+    }
+  }, [triggerMagBanner]);
+
+  const handleDronePerkShot = useCallback(
+    (perk: DronePerkSpec) => {
+      const next = applyDronePerk(combatRef.current, perk.id);
+      combatRef.current = next;
+      setCombat(next);
+      triggerTempBanner(`${perk.title}: ${perk.subtitle}`, 2100);
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Success
+      ).catch(() => {});
+    },
+    [triggerTempBanner]
+  );
+
+  const handleIncomingDroneFire = useCallback(
+    (damage: number, _archetype: DroneArchetype) => {
+      if (
+        isPausedRef.current ||
+        isArmoryOpenRef.current ||
+        matchSummary !== null
+      ) {
+        return;
+      }
+      const next = applyIncomingDamage(combatRef.current, damage);
+      combatRef.current = next;
+      setCombat(next);
+      setDamagePulseId((id) => id + 1);
+      void Haptics.notificationAsync(
+        Haptics.NotificationFeedbackType.Error
+      ).catch(() => {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy).catch(
+          () => {}
+        );
+      });
+
+      if (next.hp <= 0) {
+        stopAutoFire();
+        setIsPaused(false);
+        setIsArmoryOpen(false);
+        setMatchSummary({
+          outcome: "DEFEAT",
+          reason: "elimination",
+          localStats: {
+            kills: droneKills,
+            deaths: 1,
+            headshots: next.telemetry.headshots,
+            shotsFired: next.telemetry.shotsFired,
+            shotsHit: next.telemetry.shotsHit,
+            accuracyPct: Math.round(getAccuracyRatio(next) * 100),
+            totalDamage: next.telemetry.totalDamage,
+            hpRemaining: 0,
+          },
+        });
+      }
+    },
+    [droneKills, matchSummary, stopAutoFire]
+  );
+
+  // Smooth cooldown ring ticker for FLASH and SMOKE
+  useEffect(() => {
+    if (flashCooldownMsLeft <= 0 && smokeCooldownMsLeft <= 0) {
+      return;
+    }
+    const interval = setInterval(() => {
+      const nowMs = Date.now();
+      const nextFlash = Math.max(0, flashReadyAtMsRef.current - nowMs);
+      const nextSmoke = Math.max(0, smokeReadyAtMsRef.current - nowMs);
+      setFlashCooldownMsLeft(nextFlash);
+      setSmokeCooldownMsLeft(nextSmoke);
+    }, 100);
+    return () => clearInterval(interval);
+  }, [flashCooldownMsLeft, smokeCooldownMsLeft]);
 
   // Smooth real-recoil recovery ticker (30 Hz)
   useEffect(() => {
@@ -216,7 +477,10 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
     let lastTickMs = Date.now();
     const interval = setInterval(() => {
       const nowMs = Date.now();
-      const dtSec = Math.min(0.08, Math.max(0.001, (nowMs - lastTickMs) / 1000));
+      const dtSec = Math.min(
+        0.08,
+        Math.max(0.001, (nowMs - lastTickMs) / 1000)
+      );
       lastTickMs = nowMs;
 
       setCombat((prev) => {
@@ -257,6 +521,7 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
       if (result.completed) {
         combatRef.current = result.state;
         setCombat(result.state);
+        playReloadCompleteSound();
         void Haptics.notificationAsync(
           Haptics.NotificationFeedbackType.Success
         ).catch(() => {});
@@ -271,13 +536,16 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
       return;
     }
 
-    const unsubscribe = client.subscribe((msg: InboundMessage) => {
+    const unsubPing = client.subscribePing(setPingMs);
+    const unsubMsg = client.subscribe((msg: InboundMessage) => {
       if (msg.type === "DAMAGE_TAKEN") {
-        const current = combatRef.current;
-        const next =
-          current.shieldHp > 0
-            ? applyIncomingDamage(current, msg.damage)
-            : syncAuthoritativeHp(current, msg.hp, msg.maxHp);
+        const next = syncAuthoritativeHp(
+          combatRef.current,
+          msg.hp,
+          msg.maxHp,
+          msg.shieldHp,
+          msg.maxShieldHp
+        );
         combatRef.current = next;
         setCombat(next);
         setDamagePulseId((id) => id + 1);
@@ -298,7 +566,9 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
           const next = syncAuthoritativeHp(
             combatRef.current,
             mine.hp,
-            mine.maxHp
+            mine.maxHp,
+            mine.shieldHp,
+            mine.maxShieldHp
           );
           combatRef.current = next;
           setCombat(next);
@@ -312,6 +582,29 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
         return;
       }
 
+      if (msg.type === "UTILITY_EFFECT") {
+        if (
+          msg.utilityType === "flashbang" &&
+          msg.sourcePlayerId !== localPlayerId
+        ) {
+          setFlashPulseId((id) => id + 1);
+          void Haptics.notificationAsync(
+            Haptics.NotificationFeedbackType.Warning
+          ).catch(() => {});
+        } else if (msg.utilityType === "smoke") {
+          activateSmokeCloud(msg.durationMs);
+        } else if (
+          msg.utilityType === "frag" &&
+          msg.sourcePlayerId !== localPlayerId
+        ) {
+          const next = applyIncomingDamage(combatRef.current, 60);
+          combatRef.current = next;
+          setCombat(next);
+          setDamagePulseId((id) => id + 1);
+        }
+        return;
+      }
+
       if (msg.type === "MATCH_END") {
         stopAutoFire();
         setIsPaused(false);
@@ -319,6 +612,7 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
         const fallbackStats: PlayerMatchStats = {
           kills: 0,
           deaths: 0,
+          headshots: combatRef.current.telemetry.headshots,
           shotsFired: combatRef.current.telemetry.shotsFired,
           shotsHit: combatRef.current.telemetry.shotsHit,
           accuracyPct: Math.round(getAccuracyRatio(combatRef.current) * 100),
@@ -329,12 +623,12 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
           (localPlayerId ? msg.stats[localPlayerId] : undefined) ??
           fallbackStats;
 
-        let outcome: PostMatchSummary["outcome"] = "DRAW";
+        let outcome: MatchSummary["outcome"] = "DRAW";
         if (msg.winnerId !== null) {
           outcome = msg.winnerId === localPlayerId ? "VICTORY" : "DEFEAT";
         }
 
-        setPostMatch({
+        setMatchSummary({
           outcome,
           reason: msg.reason,
           localStats,
@@ -362,11 +656,27 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
         combatRef.current = fresh;
         setCombat(fresh);
         setMatchSeconds(msg.durationSec);
-        setOpponentHp({ hp: msg.maxHp, maxHp: msg.maxHp });
-        setPostMatch(null);
+        const opforSnap = Object.entries(msg.players).find(
+          ([id]) => id !== localPlayerId
+        )?.[1];
+        setOpponentHp(
+          opforSnap ?? {
+            hp: msg.maxHp,
+            maxHp: msg.maxHp,
+            shieldHp: 0,
+            maxShieldHp: 0,
+          }
+        );
+        setMatchSummary(null);
         setRematchRequested(false);
         setRematchReadyCount(0);
         setDamagePulseId(0);
+        setFlashPulseId(0);
+        setSmokeActive(false);
+        flashReadyAtMsRef.current = 0;
+        smokeReadyAtMsRef.current = 0;
+        setFlashCooldownMsLeft(0);
+        setSmokeCooldownMsLeft(0);
         setHitMarker(null);
         setDamagePopups([]);
         setFloorScanProgress(0);
@@ -376,12 +686,95 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
       }
     });
 
-    return unsubscribe;
-  }, [client, isMultiplayer, localPlayerId, stopAutoFire]);
+    return () => {
+      unsubPing();
+      unsubMsg();
+    };
+  }, [activateSmokeCloud, client, isMultiplayer, localPlayerId, stopAutoFire]);
+
+  const spawnDamagePopup = useCallback((popup: Omit<DamagePopup, "id">) => {
+    const popupId = nextIdRef.current++;
+    const fullPopup: DamagePopup = { ...popup, id: popupId };
+    setDamagePopups((prev) => [...prev.slice(-7), fullPopup]);
+    setTimeout(() => {
+      setDamagePopups((prev) => prev.filter((p) => p.id !== popupId));
+    }, POPUP_LIFETIME_MS);
+  }, []);
+
+  const commitConfirmedHit = useCallback(
+    (
+      zone: HitZone,
+      damage: number,
+      rangeBand: RangeBand,
+      hitPointScreen: ScreenPoint,
+      targetSlotId: string | null,
+      nowMs: number,
+      weaponId: WeaponId
+    ) => {
+      const updated = recordHitConfirmed(
+        combatRef.current,
+        zone,
+        damage,
+        rangeBand
+      );
+      combatRef.current = updated;
+      setCombat(updated);
+
+      if (isMultiplayer && client) {
+        client.sendHitClaim({
+          weaponId,
+          damage,
+          zone,
+          rangeBand,
+          timestamp: nowMs,
+        });
+      }
+
+      const sameTargetInBurst =
+        burstRef.current.slotId === targetSlotId &&
+        nowMs - burstRef.current.lastHitAtMs <= BURST_WINDOW_MS;
+
+      const burstTotal = sameTargetInBurst
+        ? burstRef.current.total + damage
+        : damage;
+
+      burstRef.current = {
+        slotId: targetSlotId,
+        total: burstTotal,
+        lastHitAtMs: nowMs,
+      };
+
+      const markerId = nextIdRef.current++;
+      setHitMarker({ id: markerId, zone });
+      spawnDamagePopup({
+        x: hitPointScreen.x,
+        y: hitPointScreen.y,
+        damage,
+        burstTotal,
+        zone,
+        rangeBand,
+      });
+
+      if (zone === "HEADSHOT") {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy).catch(
+          () => {}
+        );
+      } else {
+        void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
+          () => {}
+        );
+      }
+    },
+    [client, isMultiplayer, spawnDamagePopup]
+  );
 
   const fireSingleRound = useCallback(
     (ignoreCooldown: boolean): boolean => {
-      if (isPausedRef.current || isArmoryOpenRef.current || postMatch !== null) {
+      if (
+        isPausedRef.current ||
+        isArmoryOpenRef.current ||
+        matchSummary !== null
+      ) {
         return false;
       }
 
@@ -390,17 +783,24 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
       const attempt = tryFireWeapon(ticked.state, nowMs, { ignoreCooldown });
 
       if (!attempt.fired) {
-        if (attempt.reason === "empty" && attempt.state.reserveAmmo > 0) {
-          const reloading = startReload(attempt.state, nowMs);
-          combatRef.current = reloading;
-          setCombat(reloading);
-          stopAutoFire();
+        if (attempt.reason === "empty") {
+          playSlideLockSound();
+          if (attempt.state.reserveAmmo > 0) {
+            const reloading = startReload(attempt.state, nowMs);
+            combatRef.current = reloading;
+            setCombat(reloading);
+            playReloadStartSound(reloading.weapon.id);
+            stopAutoFire();
+          }
         }
         return false;
       }
 
-      let nextState = attempt.state;
+      const nextState = attempt.state;
+      combatRef.current = nextState;
+      setCombat(nextState);
       setFireSequence((seq) => seq + 1);
+      playFireSound(nextState.weapon.id);
       void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(
         () => {}
       );
@@ -409,96 +809,207 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
         client.sendShotFired();
       }
 
+      const vpW = viewportRef.current.width;
+      const vpH = viewportRef.current.height;
       const recoiledReticle = {
-        x: viewportRef.current.width * 0.5 + nextState.recoil.offsetX,
-        y: viewportRef.current.height * 0.5 - nextState.recoil.offsetY,
+        x: vpW * 0.5 + nextState.recoil.offsetX,
+        y: vpH * 0.5 - nextState.recoil.offsetY,
+      };
+      const shotPoint: ScreenPoint = {
+        x: recoiledReticle.x + attempt.spreadOffset.x,
+        y: recoiledReticle.y - attempt.spreadOffset.y,
       };
 
-      const hitResult = evaluateHitCheck(
-        recoiledReticle,
-        trackedPeopleRef.current,
-        nextState.weapon,
-        viewportRef.current.height
-      );
-
-      if (hitResult.hit && hitResult.zone && hitResult.hitPointScreen) {
-        nextState = recordHitConfirmed(
-          nextState,
-          hitResult.zone,
-          hitResult.damage,
-          hitResult.rangeBand ?? "mid"
+      // Mode 1: 6DoF AR Drone Waves Raycast
+      if (isDroneWaves) {
+        const outcome = droneBridgeRef.current?.shootAtReticle(
+          shotPoint.x,
+          shotPoint.y,
+          vpW,
+          vpH,
+          nextState.weapon,
+          nextState.eyeCritMultiplier
         );
-
-        if (isMultiplayer && client) {
-          client.sendHitClaim({
-            damage: hitResult.damage,
-            zone: hitResult.zone,
-            timestamp: nowMs,
-          });
-        }
-
-        const sameTargetInBurst =
-          burstRef.current.slotId === hitResult.targetSlotId &&
-          nowMs - burstRef.current.lastHitAtMs <= BURST_WINDOW_MS;
-
-        const burstTotal = sameTargetInBurst
-          ? burstRef.current.total + hitResult.damage
-          : hitResult.damage;
-
-        burstRef.current = {
-          slotId: hitResult.targetSlotId,
-          total: burstTotal,
-          lastHitAtMs: nowMs,
-        };
-
-        const markerId = nextIdRef.current++;
-        setHitMarker({ id: markerId, zone: hitResult.zone });
-
-        const popupId = nextIdRef.current++;
-        const newPopup: DamagePopup = {
-          id: popupId,
-          x: hitResult.hitPointScreen.x,
-          y: hitResult.hitPointScreen.y,
-          damage: hitResult.damage,
-          burstTotal,
-          zone: hitResult.zone,
-          rangeBand: hitResult.rangeBand,
-        };
-
-        setDamagePopups((prev) => [...prev.slice(-7), newPopup]);
-        setTimeout(() => {
-          setDamagePopups((prev) => prev.filter((p) => p.id !== popupId));
-        }, POPUP_LIFETIME_MS);
-
-        if (hitResult.zone === "HEADSHOT") {
-          void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy).catch(
-            () => {}
+        tracerSpawnerRef.current?.(
+          shotPoint.x,
+          shotPoint.y,
+          nextState.weapon.muzzleColor,
+          nextState.isAiming,
+          outcome && outcome.kind !== "miss" ? 4 : 8
+        );
+        if (outcome && outcome.kind === "drone") {
+          commitConfirmedHit(
+            outcome.zone,
+            outcome.damage,
+            outcome.rangeBand,
+            outcome.hitPointScreen,
+            outcome.droneId,
+            nowMs,
+            nextState.weapon.id
           );
-        } else {
+        } else if (
+          outcome &&
+          (outcome.kind === "mag_drop" || outcome.kind === "upgrade_core")
+        ) {
+          const markerId = nextIdRef.current++;
+          setHitMarker({ id: markerId, zone: "BODY" });
           void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
             () => {}
           );
         }
+        return true;
+      }
+
+      // Mode 2: Any-Posture + Sprint-Lead Ballistics + Optional Depth Cover Blocking
+      const hitResult = evaluateHitCheck(
+        shotPoint,
+        trackedPeopleRef.current,
+        nextState.weapon,
+        vpH,
+        {
+          viewportWidth: vpW,
+          targetDepthMeters: lastDepthMetersBySlotRef.current,
+        }
+      );
+
+      tracerSpawnerRef.current?.(
+        shotPoint.x,
+        shotPoint.y,
+        nextState.weapon.muzzleColor,
+        nextState.isAiming,
+        hitResult.distanceMeters ?? 8
+      );
+
+      if (
+        hitResult.hit &&
+        hitResult.zone &&
+        hitResult.hitPointScreen &&
+        hitResult.targetBox
+      ) {
+        const hitZone = hitResult.zone;
+        const hitDamage = hitResult.damage;
+        const hitRangeBand = hitResult.rangeBand ?? "mid";
+        const hitScreen = hitResult.hitPointScreen;
+        const hitSlotId = hitResult.targetSlotId;
+        const targetBox = hitResult.targetBox;
+        const firedWeaponId = nextState.weapon.id;
+
+        const probeFn = depthProbeRef.current;
+        if (tierSettingsRef.current.enableDepthCoverCheck && probeFn) {
+          void probeFn(shotPoint.x, shotPoint.y, targetBox)
+            .then((depthSample) => {
+              if (depthSample && showDebugBoxesRef.current) {
+                setDebugDepthReadout({
+                  crosshairDepthMeters: depthSample.crosshairDepthMeters,
+                  targetMedianDepthMeters: depthSample.targetMedianDepthMeters,
+                  blocked: depthSample.blocked,
+                });
+              }
+
+              if (depthSample?.blocked) {
+                triggerTempBanner("BLOCKED BY COVER", 900);
+                spawnDamagePopup({
+                  x: hitScreen.x,
+                  y: hitScreen.y,
+                  damage: 0,
+                  burstTotal: 0,
+                  zone: hitZone,
+                  rangeBand: hitRangeBand,
+                  blockedByCover: true,
+                });
+                void Haptics.notificationAsync(
+                  Haptics.NotificationFeedbackType.Warning
+                ).catch(() => {});
+                return;
+              }
+
+              let finalRangeBand = hitRangeBand;
+              let finalDamage = hitDamage;
+              if (
+                depthSample?.targetMedianDepthMeters !== null &&
+                depthSample?.targetMedianDepthMeters !== undefined
+              ) {
+                if (hitSlotId) {
+                  lastDepthMetersBySlotRef.current.set(
+                    hitSlotId,
+                    depthSample.targetMedianDepthMeters
+                  );
+                }
+                finalRangeBand = classifyRangeBandFromMeters(
+                  depthSample.targetMedianDepthMeters
+                );
+                finalDamage = evaluateZoneDamage(
+                  WEAPONS[firedWeaponId],
+                  hitZone,
+                  finalRangeBand
+                );
+              }
+
+              commitConfirmedHit(
+                hitZone,
+                finalDamage,
+                finalRangeBand,
+                hitScreen,
+                hitSlotId,
+                nowMs,
+                firedWeaponId
+              );
+            })
+            .catch(() => {
+              commitConfirmedHit(
+                hitZone,
+                hitDamage,
+                hitRangeBand,
+                hitScreen,
+                hitSlotId,
+                nowMs,
+                firedWeaponId
+              );
+            });
+        } else {
+          commitConfirmedHit(
+            hitZone,
+            hitDamage,
+            hitRangeBand,
+            hitScreen,
+            hitSlotId,
+            nowMs,
+            firedWeaponId
+          );
+        }
+      } else if (hitResult.whiffedBehindSprint && showDebugBoxesRef.current) {
+        spawnDamagePopup({
+          x: shotPoint.x,
+          y: shotPoint.y,
+          damage: 0,
+          burstTotal: 0,
+          zone: "BODY",
+          rangeBand: null,
+          whiffDebug: true,
+        });
       } else if (trackedPeopleRef.current.length === 0) {
         triggerKeepTargetPrompt();
       }
 
-      combatRef.current = nextState;
-      setCombat(nextState);
       return true;
     },
     [
       client,
+      commitConfirmedHit,
+      isDroneWaves,
       isMultiplayer,
-      postMatch,
+      matchSummary,
+      spawnDamagePopup,
       stopAutoFire,
       triggerKeepTargetPrompt,
+      triggerTempBanner,
     ]
   );
 
   const handleFirePressIn = useCallback(() => {
     stopAutoFire();
-    const weapon = combatRef.current.weapon;
+    const state = combatRef.current;
+    const weapon = state.weapon;
     const firedFirst = fireSingleRound(false);
     if (!firedFirst) {
       return;
@@ -506,17 +1017,24 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
 
     if (weapon.fireMode === "burst") {
       const count = weapon.burstCount ?? 3;
+      const burstDelay = Math.max(
+        40,
+        Math.round(BURST_ROUND_INTERVAL_MS / Math.max(1, state.rpmMultiplier))
+      );
       for (let i = 1; i < count; i += 1) {
         const timer = setTimeout(() => {
           fireSingleRound(true);
-        }, i * BURST_ROUND_INTERVAL_MS);
+        }, i * burstDelay);
         burstTimersRef.current.push(timer);
       }
       return;
     }
 
     if (weapon.fireMode === "auto") {
-      const intervalMs = getFireIntervalMs(weapon);
+      const intervalMs = Math.max(
+        40,
+        Math.round(getFireIntervalMs(weapon) / Math.max(1, state.rpmMultiplier))
+      );
       autoFireTimerRef.current = setInterval(() => {
         fireSingleRound(false);
       }, intervalMs);
@@ -538,11 +1056,50 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
     });
   }, []);
 
+  const handleUseFlash = useCallback(() => {
+    const nowMs = Date.now();
+    if (nowMs < flashReadyAtMsRef.current) {
+      return;
+    }
+    flashReadyAtMsRef.current = nowMs + FLASH_COOLDOWN_MS;
+    setFlashCooldownMsLeft(FLASH_COOLDOWN_MS);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
+      () => {}
+    );
+
+    if (isMultiplayer && client) {
+      client.sendUseUtility("flashbang");
+    } else {
+      setFlashPulseId((id) => id + 1);
+    }
+  }, [client, isMultiplayer]);
+
+  const handleUseSmoke = useCallback(() => {
+    const nowMs = Date.now();
+    if (nowMs < smokeReadyAtMsRef.current) {
+      return;
+    }
+    smokeReadyAtMsRef.current = nowMs + SMOKE_COOLDOWN_MS;
+    setSmokeCooldownMsLeft(SMOKE_COOLDOWN_MS);
+    void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium).catch(
+      () => {}
+    );
+
+    if (isMultiplayer && client) {
+      client.sendUseUtility("smoke");
+    } else {
+      activateSmokeCloud(SMOKE_DURATION_MS);
+    }
+  }, [activateSmokeCloud, client, isMultiplayer]);
+
   const handleReloadPress = useCallback(() => {
     stopAutoFire();
     const nowMs = Date.now();
     setCombat((prev) => {
       const next = startReload(prev, nowMs);
+      if (next.isReloading && !prev.isReloading) {
+        playReloadStartSound(next.weapon.id);
+      }
       combatRef.current = next;
       return next;
     });
@@ -553,6 +1110,9 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
       stopAutoFire();
       setCombat((prev) => {
         const next = switchLoadoutSlot(prev, slot);
+        if (next.activeSlot !== prev.activeSlot) {
+          playEquipSound(next.weapon.id);
+        }
         combatRef.current = next;
         return next;
       });
@@ -569,22 +1129,35 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
         combatRef.current = next;
         return next;
       });
+      playEquipSound(weaponId);
       void Haptics.selectionAsync().catch(() => {});
     },
     [stopAutoFire]
   );
 
-  const handleEquipShield = useCallback((shieldId: ShieldId | null) => {
-    setCombat((prev) => {
-      const next = equipShield(prev, shieldId);
-      combatRef.current = next;
-      return next;
-    });
-    void Haptics.selectionAsync().catch(() => {});
-  }, []);
+  const handleEquipShield = useCallback(
+    (shieldId: ShieldId | null) => {
+      setCombat((prev) => {
+        const next = equipShield(prev, shieldId);
+        combatRef.current = next;
+        return next;
+      });
+      if (isMultiplayer && client) {
+        client.setShield(shieldId ? SHIELDS[shieldId].shieldHp : 0);
+      }
+      void Haptics.selectionAsync().catch(() => {});
+    },
+    [client, isMultiplayer]
+  );
 
   const handleDetection = useCallback((event: ViroDetectionEvent) => {
-    const tracked = trackerRef.current.update(event.detections, Date.now());
+    const { width: vpW, height: vpH } = viewportRef.current;
+    const tracked = trackerRef.current.update(
+      event.detections,
+      Date.now(),
+      vpW,
+      vpH
+    );
     trackedPeopleRef.current = tracked;
     if (showDebugBoxesRef.current) {
       setTrackedPeople(tracked);
@@ -655,21 +1228,36 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
     combatRef.current = fresh;
     setCombat(fresh);
     setMatchSeconds(0);
+    setMatchSummary(null);
+    setDroneKills(0);
+    setDroneResetSeq((seq) => seq + 1);
+    setOffScreenIndicators([]);
+    setDebugDepthReadout(null);
+    setSmokeActive(false);
+    flashReadyAtMsRef.current = 0;
+    smokeReadyAtMsRef.current = 0;
+    setFlashCooldownMsLeft(0);
+    setSmokeCooldownMsLeft(0);
     setHitMarker(null);
     setDamagePopups([]);
     setFloorScanProgress(0);
     setShowMagBanner(false);
     setShowKeepTarget(false);
+    setTempBannerText(null);
     setIsPaused(false);
   }, [initialMaxHp, isMultiplayer, stopAutoFire]);
 
   const handleRematch = useCallback(() => {
+    if (isDroneWaves) {
+      handleResetMatch();
+      return;
+    }
     if (!isMultiplayer || !client) {
       return;
     }
     setRematchRequested(true);
     client.requestRematch();
-  }, [client, isMultiplayer]);
+  }, [client, handleResetMatch, isDroneWaves, isMultiplayer]);
 
   const handleExit = useCallback(() => {
     stopAutoFire();
@@ -679,15 +1267,39 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
   }, [onExitToLobby, stopAutoFire]);
 
   const canScavengeAmmo = isAmmoLowOrEmpty(combat);
+  const isEmpty = combat.magAmmo === 0;
+  const showReloadAlert =
+    !combat.isReloading &&
+    (isEmpty ||
+      combat.magAmmo <= Math.max(1, Math.ceil(combat.weapon.magSize * 0.25)));
 
   const viroAppProps = useMemo<CombatSceneAppProps>(
     () => ({
       weaponId: combat.weapon.id,
       isAiming: combat.isAiming,
       isReloading: combat.isReloading,
+      isEmpty,
       fireSequence,
       adsZoomOffset: combat.weapon.adsZoomOffset,
       canScavengeAmmo,
+      smokeActive,
+      smokeTriggerId,
+      isDroneWaves,
+      paused: isPaused || isArmoryOpen || matchSummary !== null,
+      droneResetSeq,
+      viewportWidth: width,
+      viewportHeight: height,
+      onDepthReady: handleDepthReady,
+      onDepthProbeReady: handleDepthProbeReady,
+      onTracerSpawnerReady: handleTracerSpawnerReady,
+      onShooterSpeedChange: handleShooterSpeedChange,
+      onDroneBridgeReady: handleDroneBridgeReady,
+      onDroneWaveStateChange: setDroneWaveHud,
+      onDroneHitOrKilled: handleDroneHitOrKilled,
+      onDroneMagDropShot: handleDroneMagDropShot,
+      onDronePerkShot: handleDronePerkShot,
+      onIncomingDroneFire: handleIncomingDroneFire,
+      onOffScreenDroneIndicators: setOffScreenIndicators,
       onFloorScanProgress: handleFloorScanProgress,
       onFloorScanComplete: handleFloorScanComplete,
     }),
@@ -695,9 +1307,28 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
       combat.weapon.id,
       combat.isAiming,
       combat.isReloading,
-      combat.weapon.adsZoomOffset,
+      isEmpty,
       fireSequence,
+      combat.weapon.adsZoomOffset,
       canScavengeAmmo,
+      smokeActive,
+      smokeTriggerId,
+      isDroneWaves,
+      isPaused,
+      isArmoryOpen,
+      matchSummary,
+      droneResetSeq,
+      width,
+      height,
+      handleDepthReady,
+      handleDepthProbeReady,
+      handleTracerSpawnerReady,
+      handleShooterSpeedChange,
+      handleDroneBridgeReady,
+      handleDroneHitOrKilled,
+      handleDroneMagDropShot,
+      handleDronePerkShot,
+      handleIncomingDroneFire,
       handleFloorScanProgress,
       handleFloorScanComplete,
     ]
@@ -706,11 +1337,15 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
   let statusBadge: TacticalStatusBadge = null;
   if (combat.isReloading) {
     statusBadge = "RELOADING";
+  } else if (tempBannerText !== null) {
+    statusBadge = tempBannerText;
   } else if (showMagBanner) {
     statusBadge = "+1 MAGAZINE";
+  } else if (isDroneWaves && droneWaveHud?.phase === "upgrade_pick") {
+    statusBadge = "SHOOT AN UPGRADE CORE";
   } else if (canScavengeAmmo) {
     statusBadge = "SCAN FLOOR FOR AMMO";
-  } else if (showKeepTarget) {
+  } else if (showKeepTarget && !isDroneWaves) {
     statusBadge = "KEEP TARGET IN VIEW";
   }
 
@@ -728,24 +1363,31 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
         style={styles.arNavigator}
         hdrEnabled
         pbrEnabled
+        depthEnabled={tierSettings.depthEnabled}
+        occlusionMode={tierSettings.occlusionMode}
+        worldMeshEnabled={tierSettings.worldMeshEnabled}
       />
 
-      {/* Zero-size sibling detector sharing the ViroARSceneNavigator AR session */}
-      <ViroObjectDetector
-        style={styles.hiddenDetector}
-        model="yolo26n"
-        mode="prompt-free"
-        confidenceThreshold={0.45}
-        maxFPS={15}
-        projectToWorld={false}
-        onDetection={handleDetection}
-      />
+      {/* Zero-size sibling detector sharing AR session (disabled in Drone Waves to max FPS) */}
+      {!isDroneWaves && (
+        <ViroObjectDetector
+          style={styles.hiddenDetector}
+          model="yolo26n"
+          mode="prompt-free"
+          confidenceThreshold={0.45}
+          maxFPS={tierSettings.detectorMaxFps}
+          projectToWorld={false}
+          onDetection={handleDetection}
+        />
+      )}
 
       <DamageVignette
         hp={combat.hp}
         maxHp={combat.maxHp}
         damagePulseId={damagePulseId}
       />
+
+      <FlashbangOverlay flashPulseId={flashPulseId} />
 
       <ScopeOverlay
         visible={showScope}
@@ -761,27 +1403,51 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
         viewportHeight={height}
         isAiming={combat.isAiming}
         recoil={combat.recoil}
+        movementBloom={combat.movementBloom}
+        shooterSpeedMps={combat.shooterSpeedMps}
         hitConeRadius={combat.weapon.hitConeRadius}
+        crosshairId={crosshairId}
+        crosshairColor={crosshairColor}
         hideBaseCrosshair={hideBaseCrosshair}
+        showReloadAlert={showReloadAlert}
         hitMarker={hitMarker}
         damagePopups={damagePopups}
         showDebugBoxes={showDebugBoxes}
         trackedPeople={trackedPeople}
+        debugDepthReadout={debugDepthReadout}
+        offScreenIndicators={isDroneWaves ? offScreenIndicators : []}
       />
 
       <TacticalHud
         combat={combat}
         matchSeconds={matchSeconds}
         isMultiplayer={isMultiplayer}
+        isDroneWaves={isDroneWaves}
+        droneWaveHud={droneWaveHud}
+        pingMs={pingMs}
         opponentHp={opponentHp}
         statusBadge={statusBadge}
         floorScanProgress={floorScanProgress}
+        flashCooldownRatio={flashCooldownMsLeft / FLASH_COOLDOWN_MS}
+        flashCooldownSec={Math.ceil(flashCooldownMsLeft / 1000)}
+        smokeCooldownRatio={smokeCooldownMsLeft / SMOKE_COOLDOWN_MS}
+        smokeCooldownSec={Math.ceil(smokeCooldownMsLeft / 1000)}
         isPaused={isPaused}
         showDebugBoxes={showDebugBoxes}
+        precisionTier={precisionTier}
+        resolvedTierLabel={tierSettings.label}
+        isDepthReady={isDepthReady}
+        crosshairId={crosshairId}
+        crosshairColor={crosshairColor}
+        onSelectCrosshairId={setCrosshairId}
+        onSelectCrosshairColor={setCrosshairColor}
+        onSelectPrecisionTier={setPrecisionTier}
         onTogglePause={handleTogglePause}
         onOpenArmory={handleOpenArmory}
         onSwitchSlot={handleSwitchSlot}
         onToggleAim={handleToggleAim}
+        onUseFlash={handleUseFlash}
+        onUseSmoke={handleUseSmoke}
         onFirePressIn={handleFirePressIn}
         onFirePressOut={handleFirePressOut}
         onReloadPress={handleReloadPress}
@@ -800,8 +1466,8 @@ export const CombatScreen: React.FC<CombatScreenProps> = ({
         onDeploy={handleDeployFromArmory}
       />
 
-      <PostMatchOverlay
-        summary={postMatch}
+      <MatchSummaryModal
+        summary={matchSummary}
         rematchRequested={rematchRequested}
         rematchReadyCount={rematchReadyCount}
         totalPlayers={rematchTotalPlayers}

@@ -1,12 +1,17 @@
 import React from "react";
-import { Modal, Pressable, StyleSheet, Text, View } from "react-native";
+import { Modal, Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
+import Svg, { Circle } from "react-native-svg";
+import type { DroneWaveHudState } from "../ar-scene/DroneEntities";
 import {
   CombatState,
   getAccuracyRatio,
   LoadoutSlot,
 } from "../game-core/combatEngine";
 import { WEAPONS } from "../game-core/weapons";
+import type { PrecisionTier } from "../settings/deviceTier";
+import type { CrosshairId } from "./crosshairs";
+import { CrosshairSelector } from "./crosshairs/CrosshairSelector";
 import { MONO_FONT, TACTICAL_COLORS } from "./tacticalTheme";
 import { WeaponIcon } from "./WeaponIcons";
 
@@ -15,21 +20,50 @@ export type TacticalStatusBadge =
   | "+1 MAGAZINE"
   | "SCAN FLOOR FOR AMMO"
   | "KEEP TARGET IN VIEW"
+  | "SHOOT AN UPGRADE CORE"
+  | (string & {})
   | null;
+
+const PRECISION_TIER_OPTIONS: readonly {
+  readonly id: PrecisionTier;
+  readonly label: string;
+}[] = [
+  { id: "auto", label: "AUTO" },
+  { id: "ultra", label: "ULTRA" },
+  { id: "balanced", label: "BALANCED" },
+  { id: "lite", label: "LITE" },
+];
 
 interface TacticalHudProps {
   readonly combat: CombatState;
   readonly matchSeconds: number;
   readonly isMultiplayer: boolean;
-  readonly opponentHp: { hp: number; maxHp: number } | null;
+  readonly isDroneWaves: boolean;
+  readonly droneWaveHud: DroneWaveHudState | null;
+  readonly pingMs: number | null;
+  readonly opponentHp: { hp: number; maxHp: number; shieldHp?: number } | null;
   readonly statusBadge: TacticalStatusBadge;
   readonly floorScanProgress: number;
+  readonly flashCooldownRatio: number;
+  readonly flashCooldownSec: number;
+  readonly smokeCooldownRatio: number;
+  readonly smokeCooldownSec: number;
   readonly isPaused: boolean;
   readonly showDebugBoxes: boolean;
+  readonly precisionTier: PrecisionTier;
+  readonly resolvedTierLabel: string;
+  readonly isDepthReady: boolean;
+  readonly crosshairId: CrosshairId;
+  readonly crosshairColor: string;
+  readonly onSelectCrosshairId: (id: CrosshairId) => void;
+  readonly onSelectCrosshairColor: (hex: string) => void;
+  readonly onSelectPrecisionTier: (tier: PrecisionTier) => void;
   readonly onTogglePause: () => void;
   readonly onOpenArmory: () => void;
   readonly onSwitchSlot: (slot: LoadoutSlot) => void;
   readonly onToggleAim: () => void;
+  readonly onUseFlash: () => void;
+  readonly onUseSmoke: () => void;
   readonly onFirePressIn: () => void;
   readonly onFirePressOut: () => void;
   readonly onReloadPress: () => void;
@@ -44,19 +78,103 @@ function formatTimer(totalSeconds: number): string {
   return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
 }
 
+const UtilityButton: React.FC<{
+  readonly label: string;
+  readonly cooldownRatio: number;
+  readonly cooldownSec: number;
+  readonly accentColor: string;
+  readonly dimmed: boolean;
+  readonly onPress: () => void;
+}> = ({
+  label,
+  cooldownRatio,
+  cooldownSec,
+  accentColor,
+  dimmed,
+  onPress,
+}) => {
+  const ready = cooldownSec <= 0;
+  const size = 48;
+  const radius = 21;
+  const circumference = 2 * Math.PI * radius;
+  const progress = ready ? 1 : Math.max(0, Math.min(1, 1 - cooldownRatio));
+  const strokeDashoffset = circumference * (1 - progress);
+
+  return (
+    <Pressable
+      onPress={onPress}
+      disabled={!ready}
+      style={({ pressed }) => [
+        styles.utilityBtn,
+        !ready && styles.disabledButton,
+        dimmed && styles.reloadDimmed,
+        pressed && styles.pressedScale,
+      ]}
+    >
+      <Svg width={size} height={size} style={StyleSheet.absoluteFill}>
+        <Circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          stroke="rgba(226, 232, 240, 0.14)"
+          strokeWidth="2.5"
+        />
+        <Circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          stroke={ready ? accentColor : TACTICAL_COLORS.textMuted}
+          strokeWidth="2.5"
+          strokeDasharray={`${circumference} ${circumference}`}
+          strokeDashoffset={strokeDashoffset}
+          rotation="-90"
+          origin={`${size / 2}, ${size / 2}`}
+        />
+      </Svg>
+      <Text
+        style={[
+          styles.utilityLabel,
+          { color: ready ? accentColor : TACTICAL_COLORS.textMuted },
+        ]}
+      >
+        {ready ? label : `${cooldownSec}s`}
+      </Text>
+    </Pressable>
+  );
+};
+
 export const TacticalHud: React.FC<TacticalHudProps> = ({
   combat,
   matchSeconds,
   isMultiplayer,
+  isDroneWaves,
+  droneWaveHud,
+  pingMs,
   opponentHp,
   statusBadge,
   floorScanProgress,
+  flashCooldownRatio,
+  flashCooldownSec,
+  smokeCooldownRatio,
+  smokeCooldownSec,
   isPaused,
   showDebugBoxes,
+  precisionTier,
+  resolvedTierLabel,
+  isDepthReady,
+  crosshairId,
+  crosshairColor,
+  onSelectCrosshairId,
+  onSelectCrosshairColor,
+  onSelectPrecisionTier,
   onTogglePause,
   onOpenArmory,
   onSwitchSlot,
   onToggleAim,
+  onUseFlash,
+  onUseSmoke,
   onFirePressIn,
   onFirePressOut,
   onReloadPress,
@@ -108,6 +226,7 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
           <Text style={styles.timerText}>
             {isMultiplayer ? "1V1 " : ""}
             {formatTimer(matchSeconds)}
+            {isMultiplayer && pingMs !== null ? ` · ${pingMs}ms` : ""}
           </Text>
         </View>
 
@@ -115,6 +234,27 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
           <View style={[styles.glassPill, styles.opforPill]}>
             <Text style={styles.opforLabel}>OPFOR</Text>
             <Text style={styles.opforHpText}>{opponentHp.hp}</Text>
+          </View>
+        )}
+
+        {isDroneWaves && droneWaveHud && (
+          <View
+            style={[
+              styles.glassPill,
+              styles.wavePill,
+              droneWaveHud.bossActive && styles.wavePillBoss,
+            ]}
+          >
+            <Text
+              style={[
+                styles.waveText,
+                droneWaveHud.bossActive && { color: TACTICAL_COLORS.amber },
+              ]}
+            >
+              {droneWaveHud.phase === "upgrade_pick"
+                ? `WAVE ${droneWaveHud.wave} CLEAR · PICK PERK`
+                : `WAVE ${droneWaveHud.wave} · ${droneWaveHud.remaining} DRONE${droneWaveHud.remaining === 1 ? "" : "S"}`}
+            </Text>
           </View>
         )}
       </View>
@@ -126,6 +266,7 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
           style={({ pressed }) => [
             styles.glassPill,
             styles.armoryBtn,
+            combat.isReloading && styles.reloadDimmed,
             pressed && styles.pressedScale,
           ]}
         >
@@ -212,24 +353,45 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
           </View>
         </View>
 
-        <Pressable
-          onPress={onToggleAim}
-          style={({ pressed }) => [
-            styles.circleButton,
-            styles.aimButton,
-            combat.isAiming && styles.aimButtonActive,
-            pressed && styles.pressedScale,
-          ]}
-        >
-          <Text
-            style={[
-              styles.circleButtonLabel,
-              combat.isAiming && { color: TACTICAL_COLORS.coral },
+        <View style={styles.leftActionRow}>
+          <Pressable
+            onPress={onToggleAim}
+            style={({ pressed }) => [
+              styles.circleButton,
+              styles.aimButton,
+              combat.isAiming && styles.aimButtonActive,
+              combat.isReloading && styles.reloadDimmed,
+              pressed && styles.pressedScale,
             ]}
           >
-            AIM
-          </Text>
-        </Pressable>
+            <Text
+              style={[
+                styles.circleButtonLabel,
+                combat.isAiming && { color: TACTICAL_COLORS.coral },
+              ]}
+            >
+              AIM
+            </Text>
+          </Pressable>
+
+          <UtilityButton
+            label="FLASH"
+            cooldownRatio={flashCooldownRatio}
+            cooldownSec={flashCooldownSec}
+            accentColor={TACTICAL_COLORS.amber}
+            dimmed={combat.isReloading}
+            onPress={onUseFlash}
+          />
+
+          <UtilityButton
+            label="SMOKE"
+            cooldownRatio={smokeCooldownRatio}
+            cooldownSec={smokeCooldownSec}
+            accentColor={TACTICAL_COLORS.teal}
+            dimmed={combat.isReloading}
+            onPress={onUseSmoke}
+          />
+        </View>
       </View>
 
       {/* Right Edge: Primary/Sidearm Quick-Swap + Ammo Bar + FIRE & RLD */}
@@ -238,7 +400,12 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
         style={[styles.rightEdgeAnchor, { right: rightPad, bottom: bottomPad }]}
       >
         {/* Bottom-Right Primary / Sidearm Quick-Swap Pill */}
-        <View style={styles.quickSwapPill}>
+        <View
+          style={[
+            styles.quickSwapPill,
+            combat.isReloading && styles.reloadDimmed,
+          ]}
+        >
           <Pressable
             onPress={() => onSwitchSlot("primary")}
             style={({ pressed }) => [
@@ -330,6 +497,7 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
               style={({ pressed }) => [
                 styles.circleButton,
                 styles.fireButton,
+                combat.isReloading && styles.reloadDimmed,
                 pressed && styles.fireButtonPressed,
               ]}
             >
@@ -398,30 +566,86 @@ export const TacticalHud: React.FC<TacticalHudProps> = ({
               </Pressable>
             </View>
 
-            <View style={styles.telemetryGrid}>
-              <View style={styles.telemetryCell}>
-                <Text style={styles.telemetryValue}>
-                  {combat.telemetry.shotsFired}
+            <ScrollView
+              showsVerticalScrollIndicator={false}
+              style={styles.modalBodyScroll}
+            >
+              <View style={styles.telemetryGrid}>
+                <View style={styles.telemetryCell}>
+                  <Text style={styles.telemetryValue}>
+                    {combat.telemetry.shotsFired}
+                  </Text>
+                  <Text style={styles.telemetryLabel}>FIRED</Text>
+                </View>
+                <View style={styles.telemetryCell}>
+                  <Text style={styles.telemetryValue}>{accuracyPct}%</Text>
+                  <Text style={styles.telemetryLabel}>ACCURACY</Text>
+                </View>
+                <View style={styles.telemetryCell}>
+                  <Text style={styles.telemetryValue}>
+                    {combat.telemetry.headshots}
+                  </Text>
+                  <Text style={styles.telemetryLabel}>HEADSHOTS</Text>
+                </View>
+                <View style={styles.telemetryCell}>
+                  <Text style={styles.telemetryValue}>
+                    {combat.telemetry.totalDamage}
+                  </Text>
+                  <Text style={styles.telemetryLabel}>DAMAGE</Text>
+                </View>
+              </View>
+
+              <View style={styles.precisionSection}>
+                <View style={styles.precisionHeaderRow}>
+                  <Text style={styles.precisionTitle}>AR PRECISION MODE</Text>
+                  <Text
+                    style={[
+                      styles.depthBadge,
+                      isDepthReady && { color: TACTICAL_COLORS.teal },
+                    ]}
+                  >
+                    {isDepthReady ? "DEPTH READY" : "SILHOUETTE MODE"}
+                  </Text>
+                </View>
+                <View style={styles.precisionButtonsRow}>
+                  {PRECISION_TIER_OPTIONS.map((opt) => {
+                    const active = precisionTier === opt.id;
+                    return (
+                      <Pressable
+                        key={opt.id}
+                        onPress={() => onSelectPrecisionTier(opt.id)}
+                        style={({ pressed }) => [
+                          styles.precisionBtn,
+                          active && styles.precisionBtnActive,
+                          pressed && styles.pressedScale,
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.precisionBtnText,
+                            active && styles.precisionBtnTextActive,
+                          ]}
+                        >
+                          {opt.label}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+                <Text style={styles.precisionSub}>
+                  {resolvedTierLabel} · MOVE {combat.shooterSpeedMps.toFixed(2)} m/s
                 </Text>
-                <Text style={styles.telemetryLabel}>FIRED</Text>
               </View>
-              <View style={styles.telemetryCell}>
-                <Text style={styles.telemetryValue}>{accuracyPct}%</Text>
-                <Text style={styles.telemetryLabel}>ACCURACY</Text>
+
+              <View style={styles.crosshairSection}>
+                <CrosshairSelector
+                  selectedId={crosshairId}
+                  selectedColor={crosshairColor}
+                  onSelectId={onSelectCrosshairId}
+                  onSelectColor={onSelectCrosshairColor}
+                />
               </View>
-              <View style={styles.telemetryCell}>
-                <Text style={styles.telemetryValue}>
-                  {combat.telemetry.headshots}
-                </Text>
-                <Text style={styles.telemetryLabel}>HEADSHOTS</Text>
-              </View>
-              <View style={styles.telemetryCell}>
-                <Text style={styles.telemetryValue}>
-                  {combat.telemetry.totalDamage}
-                </Text>
-                <Text style={styles.telemetryLabel}>DAMAGE</Text>
-              </View>
-            </View>
+            </ScrollView>
 
             <View style={styles.modalActions}>
               <Pressable
@@ -521,6 +745,22 @@ const styles = StyleSheet.create({
     fontWeight: "800",
     color: TACTICAL_COLORS.textPrimary,
   },
+  wavePill: {
+    height: 34,
+    paddingHorizontal: 11,
+    justifyContent: "center",
+    borderColor: "rgba(45, 212, 191, 0.5)",
+  },
+  wavePillBoss: {
+    borderColor: "rgba(245, 158, 11, 0.72)",
+  },
+  waveText: {
+    fontFamily: MONO_FONT,
+    fontSize: 11,
+    fontWeight: "800",
+    color: TACTICAL_COLORS.teal,
+    letterSpacing: 1.0,
+  },
   timerText: {
     fontFamily: MONO_FONT,
     fontSize: 13,
@@ -594,6 +834,25 @@ const styles = StyleSheet.create({
   vitalsRow: {
     flexDirection: "row",
     gap: 6,
+  },
+  leftActionRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 10,
+  },
+  utilityBtn: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: TACTICAL_COLORS.glassBg,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  utilityLabel: {
+    fontFamily: MONO_FONT,
+    fontSize: 9,
+    fontWeight: "900",
+    letterSpacing: 0.7,
   },
   rightEdgeAnchor: {
     position: "absolute",
@@ -743,6 +1002,9 @@ const styles = StyleSheet.create({
   disabledButton: {
     opacity: 0.4,
   },
+  reloadDimmed: {
+    opacity: 0.42,
+  },
   pressedScale: {
     transform: [{ scale: 0.95 }],
   },
@@ -754,12 +1016,23 @@ const styles = StyleSheet.create({
     padding: 24,
   },
   modalCard: {
-    width: 350,
+    width: 510,
+    maxWidth: "94%",
+    maxHeight: "90%",
     backgroundColor: TACTICAL_COLORS.glassBgStrong,
     borderWidth: 1,
     borderColor: TACTICAL_COLORS.glassBorder,
     borderRadius: 8,
-    padding: 18,
+    padding: 16,
+  },
+  modalBodyScroll: {
+    flexGrow: 0,
+    marginBottom: 12,
+  },
+  crosshairSection: {
+    paddingTop: 10,
+    borderTopWidth: 1,
+    borderColor: TACTICAL_COLORS.glassBorder,
   },
   modalHeader: {
     flexDirection: "row",
@@ -815,6 +1088,63 @@ const styles = StyleSheet.create({
     color: TACTICAL_COLORS.textMuted,
     marginTop: 2,
     letterSpacing: 0.8,
+  },
+  precisionSection: {
+    marginBottom: 14,
+  },
+  precisionHeaderRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    marginBottom: 8,
+  },
+  precisionTitle: {
+    fontFamily: MONO_FONT,
+    fontSize: 10,
+    fontWeight: "800",
+    color: TACTICAL_COLORS.textPrimary,
+    letterSpacing: 1.1,
+  },
+  depthBadge: {
+    fontFamily: MONO_FONT,
+    fontSize: 9,
+    fontWeight: "800",
+    color: TACTICAL_COLORS.amber,
+    letterSpacing: 0.8,
+  },
+  precisionButtonsRow: {
+    flexDirection: "row",
+    gap: 6,
+  },
+  precisionBtn: {
+    flex: 1,
+    paddingVertical: 7,
+    borderRadius: 4,
+    borderWidth: 1,
+    borderColor: TACTICAL_COLORS.glassBorder,
+    alignItems: "center",
+    backgroundColor: "rgba(15, 23, 34, 0.75)",
+  },
+  precisionBtnActive: {
+    borderColor: TACTICAL_COLORS.teal,
+    backgroundColor: TACTICAL_COLORS.tealGlow,
+  },
+  precisionBtnText: {
+    fontFamily: MONO_FONT,
+    fontSize: 9,
+    fontWeight: "800",
+    color: TACTICAL_COLORS.textMuted,
+    letterSpacing: 0.7,
+  },
+  precisionBtnTextActive: {
+    color: TACTICAL_COLORS.teal,
+  },
+  precisionSub: {
+    fontFamily: MONO_FONT,
+    fontSize: 9,
+    color: TACTICAL_COLORS.textMuted,
+    marginTop: 6,
+    letterSpacing: 0.6,
   },
   modalActions: {
     flexDirection: "row",
